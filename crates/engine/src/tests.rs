@@ -1409,24 +1409,26 @@ fn hooks_install_and_remove_in_temp_profiles() {
 }
 
 #[test]
-fn sign_in_errors_become_notices_and_a_failed_add_is_rolled_back() {
+fn sign_in_errors_become_notices_and_a_failed_add_is_not_saved() {
     let dir = tempfile::tempdir().unwrap();
     let cursor = FakeProvider::new(ProviderKind::Cursor, 300);
     let o = options(dir.path(), vec![cursor], &clock());
     let paths = o.paths.clone();
     let c = Account::new(ProviderKind::Cursor, "Cursor");
-    let r = Running::start(config_with(vec![c.clone()]), o);
+    let config = config_with(vec![c.clone()]);
+    config.save(&paths.config()).unwrap();
+    let r = Running::start(config, o);
+    let s = r.snapshot(|s| s.accounts.len() == 1);
+    assert_eq!(s.accounts[0].account.id, c.id);
     r.send(Command::SignIn(c.id.clone()));
     assert!(r.notice().to_lowercase().contains("sign-in"));
     r.send(Command::SignIn("nope".into()));
     assert!(r.notice().contains("Unknown account"));
 
-    // CODENOTCH_NO_SPAWN=1: the new profile cannot sign in → account and folder removed again.
+    // CODENOTCH_NO_SPAWN=1: the new profile cannot sign in, so it is not added.
     r.send(Command::AddClaudeAccount);
     assert!(r.notice().contains("CODENOTCH_NO_SPAWN"));
-    let s = r.snapshot(|s| s.accounts.len() == 1);
-    assert_eq!(s.accounts[0].account.id, c.id);
-    assert_eq!(Config::load(&paths.config()).unwrap().accounts.len(), 1);
+    assert_eq!(Config::load(&paths.config()).unwrap().accounts, [c]);
     assert!(!dir.path().join("home").join(".claude-2").exists());
     r.stop();
 }

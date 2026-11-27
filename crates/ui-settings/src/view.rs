@@ -196,6 +196,7 @@ pub(crate) struct SettingsView {
     confirm_ok: FocusHandle,
     root_focus: FocusHandle,
     nav_focus: Vec<FocusHandle>,
+    quit_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub monitors: Vec<MonitorInfo>,
     pub inputs: Inputs,
@@ -293,10 +294,10 @@ const FIELDS: [Field; 12] = [
 /// Sidebar pages, in order.
 pub(crate) const NAV: [Page; 6] = [
     Page::Accounts,
-    Page::Appearance,
-    Page::Notifications,
     Page::Analytics,
     Page::Teams,
+    Page::Appearance,
+    Page::Notifications,
     Page::General,
 ];
 
@@ -526,6 +527,7 @@ impl SettingsView {
             confirm_ok: cx.focus_handle(),
             root_focus,
             nav_focus: NAV.iter().map(|_| cx.focus_handle()).collect(),
+            quit_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             monitors: codenotch_ui_kit::window::monitors(),
             inputs,
@@ -1636,10 +1638,12 @@ impl SettingsView {
             "down" => (index + 1).min(last),
             "home" => 0,
             "end" => last,
+            "enter" | "space" => index,
             _ => return,
         };
+        let Some(&page) = pages.get(next) else { return };
         cx.stop_propagation();
-        self.go(pages[next], window, cx);
+        self.go(page, window, cx);
         window.focus(&self.nav_focus[next]);
     }
 
@@ -1647,15 +1651,8 @@ impl SettingsView {
     // Chrome
     // -----------------------------------------------------------------------------------------
 
-    /// Navigation sidebar in the shadcn `dashboard-01` look (`variant="inset"`,
-    /// `collapsible="icon"`): the window's `sidebar` fill behind the inset panel, no border.
-    /// Header: the app identity (logo + "CodeNotch"; a window drag region aligned with the
-    /// panel's header bar). Items 32 px, 8 px radius, 8 px padding, 16 px glyph + 14 px label;
-    /// hover and the active item use the `sidebar_accent` fill, the active label is medium
-    /// weight. Footer: Quit. Collapsed, it is a 48 px icon rail (the glyphs stay in place, the
-    /// labels fade out) and each item shows its label in an instant tooltip on its right. The
-    /// width is `sidebar_w` (animated by `update_sidebar`). The focus ring is drawn only after
-    /// keyboard navigation.
+    /// Inset sidebar with distinct monitoring and preferences groups. The 48 px icon rail keeps
+    /// the same order and exposes the hidden labels as tooltips.
     fn render_sidebar(
         &self,
         t_: &Theme,
@@ -1669,6 +1666,9 @@ impl SettingsView {
         // Labels fade out faster than the width closes (no clipped text under the panel).
         let label_alpha = progress * progress;
         let theme = *t_;
+        let padding = px(8. + 4. * progress);
+        let active_fill =
+            codenotch_ui_kit::theme::lerp(t_.sidebar_accent, t_.sidebar_active_icon, 0.10);
         let nav_item = |id: gpui::ElementId,
                         selected: bool,
                         focused: bool,
@@ -1676,23 +1676,34 @@ impl SettingsView {
                         label: String| {
             div()
                 .id(id)
-                .h(px(32.))
+                .h(px(34.))
+                .flex_shrink_0()
                 .px(px(8.))
                 .rounded(px(widgets::RADIUS))
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(10.))
                 .cursor_pointer()
                 .text_color(t_.foreground)
                 .when(selected, |d| {
-                    d.bg(t_.sidebar_accent).font_weight(FontWeight::MEDIUM)
+                    d.bg(active_fill).font_weight(FontWeight::SEMIBOLD)
                 })
-                .hover(|s| s.bg(t_.sidebar_accent))
+                .hover(|s| {
+                    s.bg(if selected {
+                        active_fill
+                    } else {
+                        t_.sidebar_accent
+                    })
+                })
                 .when(focused, |d| {
                     d.child(widgets::focus_ring(t_, widgets::RADIUS))
                 })
-                .child(nav_icon(t_, icon))
+                .child(nav_icon(t_, icon).text_color(if selected {
+                    t_.sidebar_active_icon
+                } else {
+                    t_.muted_foreground
+                }))
                 .when(!rail, |d| {
                     d.child(
                         div()
@@ -1707,13 +1718,42 @@ impl SettingsView {
                 })
         };
         let mut nav = div()
+            .id("settings-nav")
             .flex_1()
             .min_h(px(0.))
-            .p(px(8.))
+            .overflow_y_scroll()
+            .px(padding)
+            .py(px(8.))
             .flex()
             .flex_col()
-            .gap(px(4.));
+            .gap(px(3.));
         for (i, page) in self.nav_pages().into_iter().enumerate() {
+            let section = match page {
+                Page::Accounts => Some("Monitoring"),
+                Page::Appearance => Some("Preferences"),
+                _ => None,
+            };
+            if let Some(section) = section {
+                if page == Page::Appearance {
+                    nav = nav.child(div().h(px(9.)).flex_none());
+                }
+                if !rail {
+                    nav = nav.child(
+                        div()
+                            .h(px(20. * progress))
+                            .flex_none()
+                            .overflow_hidden()
+                            .px(px(8.))
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t_.muted_foreground)
+                            .opacity(label_alpha)
+                            .child(t(lang, section).to_string()),
+                    );
+                }
+            }
             let selected = self.page == page;
             let focused = keyboard && self.nav_focus[i].is_focused(window);
             let label = t(lang, page_title(page)).to_string();
@@ -1733,15 +1773,37 @@ impl SettingsView {
         }
         let quit = self.on_command(Command::Quit);
         let quit_label = t(lang, "Quit CodeNotch").to_string();
-        let footer = div().flex_none().p(px(8.)).child(
-            SideTip::new(
-                "nav-quit-tip",
-                theme,
-                quit_label.clone(),
-                nav_item("nav-quit".into(), false, false, glyph::QUIT, quit_label)
-                    .on_click(move |_, window, cx| quit(window, cx)),
-            )
-            .disabled(!rail),
+        let footer = div().flex_none().px(padding).py(px(8.)).child(
+            div()
+                .border_t_1()
+                .border_color(t_.sidebar_border)
+                .pt(px(8.))
+                .child(
+                    SideTip::new(
+                        "nav-quit-tip",
+                        theme,
+                        quit_label.clone(),
+                        nav_item(
+                            "nav-quit".into(),
+                            false,
+                            keyboard && self.quit_focus.is_focused(window),
+                            glyph::QUIT,
+                            quit_label,
+                        )
+                        .text_color(t_.muted_foreground)
+                        .track_focus(&self.quit_focus.clone().tab_stop(true))
+                        .on_click(move |_, window, cx| quit(window, cx))
+                        .on_key_down(cx.listener(
+                            |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                    this.send(Command::Quit, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .disabled(!rail),
+                ),
         );
         // Identity: the 32 px logo (centred on the rail like the glyphs) and the name, level
         // with the panel's header bar; it moves the window like a title bar.
@@ -1750,11 +1812,15 @@ impl SettingsView {
             .flex_none()
             .h(px(SETTINGS_INSET_MARGIN + SETTINGS_HEADER_H))
             .pt(px(SETTINGS_INSET_MARGIN))
-            .px(px(8.))
+            .px(padding)
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(app_logo(t_))
+            .gap(px(10.))
+            .child(
+                gpui::img(crate::SIDEBAR_LOGO_ASSET)
+                    .size(px(32.))
+                    .flex_none(),
+            )
             .when(!rail, |d| {
                 d.child(
                     div()
@@ -1974,26 +2040,6 @@ impl SettingsView {
     }
 }
 
-/// The CodeNotch mark of the sidebar header: a 32 px `primary` tile holding a ring (the notch's
-/// usage ring) in `primary_foreground`.
-fn app_logo(t_: &Theme) -> gpui::Div {
-    div()
-        .flex_none()
-        .size(px(32.))
-        .rounded(px(widgets::RADIUS))
-        .bg(t_.primary)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .size(px(14.))
-                .rounded_full()
-                .border(px(2.5))
-                .border_color(t_.primary_foreground),
-        )
-}
-
 /// The lucide "panel-left" icon (16 px box): a rounded frame with a divider at a third.
 fn panel_left_icon(t_: &Theme) -> gpui::Div {
     div()
@@ -2145,8 +2191,16 @@ mod tests {
 
     #[test]
     fn teams_page_hidden_until_a_server_is_configured() {
-        assert!(!nav_pages(false).contains(&Page::Teams));
-        assert_eq!(nav_pages(false).len(), NAV.len() - 1);
+        assert_eq!(
+            nav_pages(false),
+            [
+                Page::Accounts,
+                Page::Analytics,
+                Page::Appearance,
+                Page::Notifications,
+                Page::General,
+            ]
+        );
         assert_eq!(nav_pages(true), NAV.to_vec());
         let mut s = codenotch_core::Settings::default();
         s.teams_endpoint.clear();

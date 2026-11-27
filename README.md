@@ -562,7 +562,7 @@ All settings live under `settings` in `config.gpui.json`. Keys are camelCase.
 | `telegramChatId` | Telegram chat id (the bot token is not stored here). | `""` |
 | `discordEnabled` | Send alerts to Discord. | `false` |
 | `launchAtStartup` | Open CodeNotch at login. | `false` |
-| `trayShowsUsage` | Tray tooltip lists the percentages. | `true` |
+| `trayShowsUsage` | Add the highest usage percentage as a badge on the notification-area icon. | `true` |
 | `hotkey` | Global shortcut, for example `"Ctrl+Alt+N"`. `null` = none. | `null` |
 | `historyHours` | Hours of history kept in `history.jsonl`. | `24` |
 | `analyticsDays` | Analytics period in days. | `7` |
@@ -797,16 +797,23 @@ this member sent; sync goes on from then.
 
 **Requirements:** Windows, Rust stable with the MSVC toolchain, PowerShell 5.1 or later, and
 optionally GNU Make 4.x for Windows (`winget install ezwinports.make`) for the `make` targets.
+Hot reload also requires Bun.
 
 ```powershell
 make demo        # debug build, then the GUI on made-up figures (no engine, no network)
-make dev         # rebuild and restart the debug app on every save (Ctrl+C to stop)
+make hot         # rebuild on save and restart the debug app after a successful build
 make ci          # fmt-check + clippy -D warnings + tests: run before every push
 ```
 
 `cargo build` alone builds only the app (the workspace's default member). Build both executables
 with `cargo build --workspace` or `cargo build --release -p codenotch -p codenotch-hook`.
 `codenotch-hook.exe` must sit next to `codenotch.exe`.
+
+Hot reload keeps the current app running during compilation and after a failed build.
+Each session runs copies of both executables with a temporary data folder that persists across
+reloads. Ctrl+C closes that instance and removes the session directory. If Windows Make asks
+to terminate the batch job, confirm the prompt. To run hot reload directly, use
+`bun run scripts/hot.ts -- --demo`.
 
 <details>
 <summary><b>All <code>make</code> targets</b></summary>
@@ -821,7 +828,7 @@ with `cargo build --workspace` or `cargo build --release -p codenotch -p codenot
 | `make check` | `cargo check --workspace`. |
 | `make demo` | Debug build, then `--demo`. |
 | `make run` | Debug build, then start the real app. |
-| `make dev` | Watch mode: build, start the debug app, then on every save under `crates\`, `Cargo.toml`, `Cargo.lock` or `.cargo\` stop it, rebuild and start it again. A failed build leaves it stopped until the next save. |
+| `make hot` / `make dev` | Rebuild on changes to `crates/`, `Cargo.toml`, `Cargo.lock` or `.cargo/`, then restart the debug copy after a successful build. |
 | `make run-release` | Release build, then start the real app. |
 | `make settings` | Debug build, then start with the settings window open. |
 | `make once` / `make once-safe` | Debug build, then `--once` (`once-safe` sets `CODENOTCH_NO_SPAWN=1`). |
@@ -841,7 +848,7 @@ with `cargo build --workspace` or `cargo build --release -p codenotch -p codenot
 | `make clean` | `cargo clean` and remove `dist\`. |
 | `make size` / `make loc` | Size of the release executables / lines of Rust per crate. |
 
-Variables: `ARGS=...` adds arguments to the run targets (`make dev ARGS=--demo SAFE=1`), `SAFE=1`
+Variables: `ARGS=...` adds arguments to the run targets (`make hot ARGS=--demo SAFE=1`), `SAFE=1`
 sets `CODENOTCH_NO_SPAWN=1` for them, `CRATE=` picks the package for `test-crate`, `INSTALL_DIR=`
 changes the install folder, `CARGO=` the cargo executable.
 

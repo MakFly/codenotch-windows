@@ -24,11 +24,10 @@ log.workspace = true
 codenotch-notify.workspace = true
 codenotch-activity.workspace = true
 codenotch-teams.workspace = true
+png = "0.17"
 
 [dev-dependencies]
 tempfile.workspace = true
-# Only for the test that (re)generates assets/codenotch.ico from the tray rasteriser.
-png = "0.17"
 
 [build-dependencies]
 # Application icon + version resource (already in the lock file through gpui).

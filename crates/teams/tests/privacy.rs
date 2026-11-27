@@ -83,6 +83,7 @@ fn sentinels_never_reach_the_wire_the_disk_or_debug() {
         since: NOW,
         cost: None,
         detail: Some(PROMPT.into()),
+        prompt: Some(PROMPT.into()),
     };
     let hook = hook_body();
     assert!(hook.len() >= 256 * 1024);

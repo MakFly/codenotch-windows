@@ -113,11 +113,12 @@ impl Session {
             since: self.since.div_euclid(1000),
             cost: None,
             detail,
+            prompt: self.prompt.clone(),
         }
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max {
         t.to_string()

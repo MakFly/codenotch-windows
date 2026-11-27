@@ -1,4 +1,4 @@
-//! Circular progress rings painted with gpui paths.
+//! Circular progress rings painted with GPUI's rounded quads and paths.
 //!
 //! Angles are in **degrees, clockwise from 12 o'clock**. A fraction ≤ 0 draws
 //! nothing (no zero-length dot); a tiny positive fraction with round caps draws a dot; a
@@ -16,8 +16,8 @@
 use crate::metrics::{ring_units as u, RING_BOX, RING_K};
 use codenotch_core::config::WeeklyRing;
 use gpui::{
-    canvas, point, px, Canvas, FillOptions, Hsla, PathBuilder, PathStyle, Pixels, Point, Styled,
-    Window,
+    canvas, fill, point, px, size, transparent_black, Bounds, Canvas, FillOptions, Hsla,
+    PathBuilder, PathStyle, Pixels, Point, Styled, Window,
 };
 use std::f32::consts::PI;
 
@@ -277,17 +277,27 @@ pub fn paint_arc(
     if sweep_deg <= 0.0 || width <= 0.0 || radius <= 0.0 {
         return;
     }
-    let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::non_zero()));
     if sweep_deg >= 359.999 {
-        let (outer, inner) = annulus(center, radius, width);
-        builder.add_polygon(&outer, true);
-        builder.add_polygon(&inner, true);
-    } else {
-        builder.add_polygon(
-            &arc_polygon(center, radius, width, start_deg, sweep_deg, cap),
-            true,
-        );
+        let outer = radius + width / 2.0;
+        // The rounded quad shader antialiases both circular edges continuously, even when
+        // the track is only a few device pixels wide.
+        if width >= outer {
+            paint_disc(window, center, outer, color);
+        } else {
+            window.paint_quad(
+                fill(circle_bounds(center, outer), transparent_black())
+                    .corner_radii(px(outer))
+                    .border_widths(px(width))
+                    .border_color(color),
+            );
+        }
+        return;
     }
+    let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::non_zero()));
+    builder.add_polygon(
+        &arc_polygon(center, radius, width, start_deg, sweep_deg, cap),
+        true,
+    );
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
@@ -298,11 +308,12 @@ pub fn paint_disc(window: &mut Window, center: Point<Pixels>, radius: f32, color
     if radius <= 0.0 {
         return;
     }
-    let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::non_zero()));
-    builder.add_polygon(&circle(center, radius, true), true);
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    window.paint_quad(fill(circle_bounds(center, radius), color).corner_radii(px(radius)));
+}
+
+fn circle_bounds(center: Point<Pixels>, radius: f32) -> Bounds<Pixels> {
+    let r = px(radius);
+    Bounds::new(center - point(r, r), size(2.0 * r, 2.0 * r))
 }
 
 /// Dashed arc: butt-capped dashes of `dash.0` px every `dash.0 + dash.1` px along the centre
@@ -360,30 +371,6 @@ pub fn polar(center: Point<Pixels>, radius: f32, deg: f32) -> Point<Pixels> {
 
 fn segments(radius: f32, sweep_deg: f32) -> usize {
     ((radius * sweep_deg.to_radians()).ceil() as usize).clamp(4, 720)
-}
-
-fn circle(center: Point<Pixels>, radius: f32, clockwise: bool) -> Vec<Point<Pixels>> {
-    let n = segments(radius, 360.0);
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / n as f32 * 360.0;
-            polar(center, radius, if clockwise { t } else { -t })
-        })
-        .collect()
-}
-
-/// Outer (clockwise) and inner (counter-clockwise) outlines of a full annulus.
-fn annulus(
-    center: Point<Pixels>,
-    radius: f32,
-    width: f32,
-) -> (Vec<Point<Pixels>>, Vec<Point<Pixels>>) {
-    let ro = radius + width / 2.0;
-    let ri = (radius - width / 2.0).max(0.0);
-    (
-        circle(center, ro, true),
-        circle(center, ri.max(0.01), false),
-    )
 }
 
 /// Closed outline of an arc stroke (outer edge → end cap → inner edge → start cap).

@@ -643,6 +643,9 @@ pub struct SessionInfo {
     /// Short detail: last prompt (≤120 chars), waiting message or current tool. No secrets.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Local prompt excerpt for the hover card. Kept in memory.
+    #[serde(skip)]
+    pub prompt: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------

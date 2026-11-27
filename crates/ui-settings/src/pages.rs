@@ -1947,12 +1947,11 @@ impl SettingsView {
                 }
             });
 
+        // Resolve the width cap in block layout before measuring the nested flex rows.
         div()
             .max_w(px(640.))
             .w_full()
             .mx_auto()
-            .flex()
-            .flex_col()
             .child(body)
             .child(footer)
     }

@@ -5,7 +5,7 @@ use crate::cell::{is_current, sweep};
 use crate::text::{datetime, t, tf};
 use chrono::{Datelike, TimeZone, Timelike};
 use codenotch_core::config::Settings;
-use codenotch_core::format::{age, forecast_card, reset_card, used_line, ForecastTone};
+use codenotch_core::format::{age, duration, forecast_card, reset_card, used_line, ForecastTone};
 use codenotch_core::i18n::{tr, tr_label, Lang};
 use codenotch_core::model::{AccountView, ActivityState, LimitWindow, ProviderKind, ReadingStatus};
 
@@ -46,9 +46,40 @@ pub enum Block {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {
+    pub id: String,
     pub state: ActivityState,
-    pub left: String,
-    pub right: Option<String>,
+    pub title: String,
+    pub status: Option<String>,
+    pub duration: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionExpansion(Option<(String, String)>);
+
+impl SessionExpansion {
+    pub fn is_open(&self, account: &str, session: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(a, s)| a == account && s == session)
+    }
+
+    pub fn toggle(&mut self, account: String, session: String) {
+        self.0 = (!self.is_open(&account, &session)).then_some((account, session));
+    }
+
+    pub fn retain(&mut self, model: Option<&CardModel>) {
+        if let Some((account, session)) = &self.0 {
+            if !model.is_some_and(|m| {
+                &m.account_id == account
+                    && m.sessions
+                        .iter()
+                        .any(|s| &s.id == session && s.detail.is_some())
+            }) {
+                self.0 = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,7 +104,8 @@ pub struct CardModel {
     pub notes: Vec<String>,
     pub sign_in: Option<SignIn>,
     pub sessions: Vec<SessionRow>,
-    /// "and 3 more".
+    pub session_heading: String,
+    /// Count of sessions beyond the hover card's limit.
     pub more: Option<String>,
 }
 
@@ -190,7 +222,18 @@ pub fn card_model<Tz: TimeZone>(view: &AccountView, cx: &CardCtx<'_, Tz>) -> Car
         busy: cx.signing_in,
     });
 
-    let (sessions, more) = session_rows(view, lang);
+    let (sessions, more) = session_rows(view, lang, cx.now);
+    let working = view
+        .sessions
+        .iter()
+        .filter(|s| s.state == ActivityState::Working)
+        .count()
+        + usize::from(view.sessions.is_empty() && view.activity == ActivityState::Working);
+    let session_heading = match working {
+        0 => t(lang, "Sessions").to_string(),
+        1 => t(lang, "1 session in progress").to_string(),
+        n => tf(lang, "{n} sessions in progress", &[("n", &n.to_string())]),
+    };
     CardModel {
         account_id: view.account.id.clone(),
         provider,
@@ -203,6 +246,7 @@ pub fn card_model<Tz: TimeZone>(view: &AccountView, cx: &CardCtx<'_, Tz>) -> Car
         notes,
         sign_in,
         sessions,
+        session_heading,
         more,
     }
 }
@@ -262,15 +306,47 @@ fn row_for<Tz: TimeZone>(w: &LimitWindow, current: bool, cx: &CardCtx<'_, Tz>) -
 
 fn state_word(lang: Lang, s: ActivityState) -> Option<String> {
     match s {
-        ActivityState::Working => Some(tr(lang, "Working").to_string()),
-        ActivityState::Waiting => Some(tr(lang, "needs your input").to_string()),
+        ActivityState::Waiting => Some(t(lang, "Needs your input").to_string()),
         ActivityState::Done => Some(tr(lang, "Done").to_string()),
-        ActivityState::Idle => None,
+        ActivityState::Working | ActivityState::Idle => None,
     }
 }
 
-/// Session rows: waiting first, then busy, then the rest; newest first; at most 5.
-fn session_rows(view: &AccountView, lang: Lang) -> (Vec<SessionRow>, Option<String>) {
+/// Pick one readable line even when a provider uses the raw prompt as its title.
+fn short_title(title: &str, fallback: &str) -> String {
+    let clean = |line: &str| {
+        let line = line.trim().trim_start_matches('#').trim();
+        line.to_string()
+    };
+    let is_request = |line: &str| matches!(line, "My request:" | "Ma demande :");
+    let is_text = |line: &String| {
+        !line.is_empty()
+            && !is_request(line)
+            && !line.starts_with("Files mentioned by the user:")
+            && !line.starts_with("codex-clipboard-")
+            && !line.starts_with("Image attachment:")
+            && !line.starts_with("Distinguish instructions in attached documents")
+    };
+    let line = title
+        .lines()
+        .map(clean)
+        .skip_while(|line| !is_request(line))
+        .skip(1)
+        .find(&is_text)
+        .or_else(|| title.lines().map(clean).find(is_text))
+        .unwrap_or_else(|| fallback.to_string());
+    clip_text(&line, 54)
+}
+
+fn clip_text(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Session rows: waiting first, then busy, then the rest, newest first in each group.
+fn session_rows(view: &AccountView, lang: Lang, now: i64) -> (Vec<SessionRow>, Option<String>) {
     let mut list: Vec<&codenotch_core::model::SessionInfo> = view.sessions.iter().collect();
     list.sort_by(|a, b| {
         b.state
@@ -281,28 +357,65 @@ fn session_rows(view: &AccountView, lang: Lang) -> (Vec<SessionRow>, Option<Stri
     let mut rows: Vec<SessionRow> = list
         .iter()
         .take(MAX_SESSIONS)
-        .map(|s| SessionRow {
-            state: s.state,
-            left: if s.title.is_empty() {
-                s.id.clone()
-            } else {
-                s.title.clone()
-            },
-            right: state_word(lang, s.state),
+        .map(|s| {
+            let title = short_title(&s.title, view.account.provider.display_name());
+            let detail = s
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    s.detail.as_deref().map(str::trim).filter(|text| {
+                        !text.is_empty()
+                            && !["Working", "Needs your input", "Waiting on you", "Done"]
+                                .iter()
+                                .any(|state| text.eq_ignore_ascii_case(state))
+                    })
+                })
+                .or_else(|| {
+                    (!s.title.trim().is_empty() && s.title.trim() != title)
+                        .then_some(s.title.trim())
+                })
+                .map(|text| clip_text(text, 1600));
+            SessionRow {
+                id: s.id.clone(),
+                state: s.state,
+                status: state_word(lang, s.state),
+                duration: (matches!(s.state, ActivityState::Waiting | ActivityState::Working)
+                    && s.since > 0)
+                    .then(|| {
+                        let elapsed = now.saturating_sub(s.since);
+                        if elapsed < 60 {
+                            "<1 min".to_string()
+                        } else {
+                            duration(lang, elapsed)
+                        }
+                    }),
+                title,
+                detail,
+            }
         })
         .collect();
     if rows.is_empty() && view.activity != ActivityState::Idle {
         rows.push(SessionRow {
+            id: String::new(),
             state: view.activity,
-            left: view.account.provider.display_name().to_string(),
-            right: state_word(lang, view.activity),
+            title: view.account.provider.display_name().to_string(),
+            status: state_word(lang, view.activity),
+            duration: None,
+            detail: None,
         });
     }
     let more = (list.len() > MAX_SESSIONS).then(|| {
+        let hidden = list.len() - MAX_SESSIONS;
         tf(
             lang,
-            "and {n} more",
-            &[("n", &(list.len() - MAX_SESSIONS).to_string())],
+            if hidden == 1 {
+                "{n} more session"
+            } else {
+                "{n} more sessions"
+            },
+            &[("n", &hidden.to_string())],
         )
     });
     (rows, more)
@@ -357,7 +470,8 @@ mod tests {
         // sessions: working before done
         assert_eq!(m.sessions.len(), 2);
         assert_eq!(m.sessions[0].state, ActivityState::Working);
-        assert_eq!(m.sessions[0].right.as_deref(), Some("Working"));
+        assert_eq!(m.session_heading, "1 session in progress");
+        assert!(m.sessions[0].duration.is_some());
         assert!(m.sign_in.is_none());
         assert!(m.notes.is_empty());
     }
@@ -517,9 +631,38 @@ mod tests {
         assert!(
             matches!(&m.blocks[1], Block::Group { heading, rows } if heading == "Opus" && rows.len() == 2)
         );
-        assert_eq!(m.sessions.len(), 5);
-        assert_eq!(m.sessions[0].left, "p3");
-        assert_eq!(m.sessions[1].left, "p7");
-        assert_eq!(m.more.as_deref(), Some("and 3 more"));
+        assert_eq!(m.sessions.len(), 3);
+        assert_eq!(m.sessions[0].title, "p3");
+        assert_eq!(m.sessions[0].status.as_deref(), Some("Needs your input"));
+        assert_eq!(m.sessions[1].title, "p7");
+        assert_eq!(m.more.as_deref(), Some("5 more sessions"));
+    }
+
+    #[test]
+    fn compact_title_and_prompt_remain_separate() {
+        let mut snap = Snapshot::demo_at(NOW);
+        let view = snap.account_mut(ids::CODEX).unwrap();
+        let raw = "# Files mentioned by the user:\n## codex-clipboard-example.png\nImage attachment: true\n\n## My request:\nAffiner la barre des tâches\nDétail supplémentaire.";
+        view.sessions = vec![SessionInfo {
+            id: "active".into(),
+            title: raw.into(),
+            state: ActivityState::Working,
+            since: NOW - 20,
+            prompt: Some(raw.into()),
+            ..Default::default()
+        }];
+        let card = model(&snap, ids::CODEX, Lang::Fr, false);
+        let row = &card.sessions[0];
+        assert_eq!(row.title, "Affiner la barre des tâches");
+        assert_eq!(row.duration.as_deref(), Some("<1 min"));
+        assert_eq!(row.detail.as_deref(), Some(raw));
+        assert_eq!(card.session_heading, "1 session en cours");
+
+        let mut expansion = SessionExpansion::default();
+        expansion.toggle(card.account_id.clone(), row.id.clone());
+        expansion.retain(Some(&card));
+        assert!(expansion.is_open(&card.account_id, &row.id));
+        expansion.retain(None);
+        assert!(!expansion.is_open(&card.account_id, &row.id));
     }
 }

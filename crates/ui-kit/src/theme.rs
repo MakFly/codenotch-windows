@@ -141,8 +141,10 @@ pub struct Theme {
     /// Navigation pane.
     pub sidebar: Hsla,
     pub sidebar_border: Hsla,
-    /// Hovered / active navigation item.
+    /// Hovered navigation item.
     pub sidebar_accent: Hsla,
+    /// Warm brand accent marking the current navigation item.
+    pub sidebar_active_icon: Hsla,
     // --- status (Tailwind 600 on light, 400 on dark) ---
     pub success: Hsla,
     pub warning: Hsla,
@@ -156,6 +158,12 @@ pub struct Theme {
     pub chart_others: Hsla,
     /// A single series not tied to a provider (sessions of every provider): neutral.
     pub chart_neutral: Hsla,
+    // --- analytics summary (separate from provider series colours) ---
+    pub analytics_cost: Hsla,
+    pub analytics_tokens: Hsla,
+    pub analytics_cache: Hsla,
+    pub analytics_plan_positive: Hsla,
+    pub analytics_plan_below: Hsla,
     // --- activity heatmap (GitHub contribution levels 0..=4) ---
     pub heat_0: Hsla,
     pub heat_1: Hsla,
@@ -200,6 +208,7 @@ impl Theme {
             sidebar: c(0x171717),
             sidebar_border: ca(0xffffff1a),
             sidebar_accent: c(0x262626),
+            sidebar_active_icon: c(0xff9b7d),
             success: c(0x4ade80),
             warning: c(0xfbbf24),
             critical: c(0xf87171),
@@ -207,6 +216,11 @@ impl Theme {
             card_shadow: false,
             chart_others: c(0x737373),
             chart_neutral: c(0xd4d4d4),
+            analytics_cost: c(0xff9b7d),
+            analytics_tokens: c(0xa7b5ff),
+            analytics_cache: c(0x86dcc2),
+            analytics_plan_positive: c(0x4ade80),
+            analytics_plan_below: c(0xf4c875),
             // Level 0 a step above the card (#171717) so empty days still read as cells.
             heat_0: c(0x232323),
             heat_1: c(0x155d34),
@@ -250,6 +264,7 @@ impl Theme {
             sidebar: c(0xfafafa),
             sidebar_border: c(0xe5e5e5),
             sidebar_accent: c(0xf5f5f5),
+            sidebar_active_icon: c(0xa43b23),
             success: c(0x16a34a),
             warning: c(0xd97706),
             critical: c(0xdc2626),
@@ -257,6 +272,11 @@ impl Theme {
             card_shadow: true,
             chart_others: c(0xa3a3a3),
             chart_neutral: c(0x404040),
+            analytics_cost: c(0xa43b23),
+            analytics_tokens: c(0x3f4a9d),
+            analytics_cache: c(0x166958),
+            analytics_plan_positive: c(0x166534),
+            analytics_plan_below: c(0x835511),
             heat_0: c(0xebedf0),
             heat_1: c(0x9be9a8),
             heat_2: c(0x40c463),

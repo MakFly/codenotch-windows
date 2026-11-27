@@ -3,6 +3,7 @@
 # Run `make` (or `make help`) for the list of targets.
 #
 # Requirements: GNU Make 4.x for Windows (e.g. winget ezwinports.make), cargo, PowerShell 5.1+.
+# Hot reload additionally uses Bun.
 #
 # --- Why the shell is pinned -----------------------------------------------------------------
 # GNU Make for Windows runs recipes with sh.exe when it finds one on PATH and with cmd.exe
@@ -205,7 +206,7 @@ endef
 # =============================================================================================
 
 .PHONY: help build release hook check \
-        demo run dev run-release settings once once-safe doctor version \
+        demo run dev hot run-release settings once once-safe doctor version \
         test test-crate lint fmt fmt-check ci \
         dist update-manifest install uninstall \
         stop logs data-dir clean size loc
@@ -230,8 +231,10 @@ demo: build ## Open the notch on fake data (--demo): no engine, no network
 run: build ## Start the real app (debug build)
 	$(NO_SPAWN) "$(DEBUG_EXE)" $(ARGS)
 
-dev: ## Watch crates\, Cargo.toml/.lock, .cargo\: rebuild and restart the debug app on save (Ctrl+C to stop)
-	powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\dev.ps1 -Cargo "$(CARGO)" -TargetDir "$(TARGET_DIR)" -AppArgs "$(ARGS)" $(if $(filter 1,$(SAFE)),-Safe)
+dev: hot ## Alias for hot
+
+hot: ## Rebuild on save and restart an isolated debug copy after a successful build (Bun, Ctrl+C to stop)
+	@bun run scripts/hot.ts --cargo "$(CARGO)" --target-dir "$(TARGET_DIR)" $(if $(filter 1,$(SAFE)),--safe) -- $(ARGS)
 
 run-release: release ## Start the real app (release build)
 	$(NO_SPAWN) "$(RELEASE_EXE)" $(ARGS)

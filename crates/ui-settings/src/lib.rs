@@ -43,6 +43,9 @@ use view::SettingsView;
 /// check it against `codenotch_platform::hotkey::parse`.
 pub use logic::{normalize_hotkey, FieldError};
 
+/// Embedded app mark supplied by the host application's asset source.
+pub const SIDEBAR_LOGO_ASSET: &str = "brand/codenotch.png";
+
 /// Open (or focus) the settings window. Opens on the last page shown in this session
 /// (Accounts the first time). Focusing an open window keeps its current page.
 pub fn open(model: Entity<UiModel>, cx: &mut App) {

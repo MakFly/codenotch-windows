@@ -20,7 +20,7 @@
 //! (10 fps working spin, ~11 fps waiting pulse); otherwise only a 1 s work-area check runs.
 
 use crate::adaptive;
-use crate::card::{card_model, Bar, Block, CardCtx, CardModel, Row};
+use crate::card::{card_model, Bar, Block, CardCtx, CardModel, Row, SessionExpansion};
 use crate::cell::{cell_model, CellModel};
 use crate::dims::*;
 use crate::easing::{self, progress, Bezier};
@@ -41,10 +41,11 @@ use codenotch_ui_kit::window::{self as kwin, DeviceRect, MonitorInfo};
 use codenotch_ui_kit::{RingSpec, Theme, UiModel};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, img, point, px, svg, AnyElement, App, Context, CursorStyle, Entity, FillOptions,
-    Font, FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
-    Point, Render, StatefulInteractiveElement, Styled, Task, Window,
+    canvas, div, img, point, px, size, svg, AnyElement, App, Bounds, Context, CursorStyle, Div,
+    Entity, FillOptions, Font, FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathStyle, Pixels, Point, Render, StatefulInteractiveElement, Styled, Task,
+    Window,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -215,6 +216,7 @@ pub(crate) struct NotchView {
     started: bool,
 
     card_cell: Option<usize>,
+    session_expansion: SessionExpansion,
     /// (cell, rect, tail_u) last drawn, and the glide start (from rect, from tail, time).
     card_drawn: Option<(usize, Rect, f32)>,
     card_glide: Option<(Rect, f32, f64)>,
@@ -317,6 +319,7 @@ impl NotchView {
             fold: FoldAnim::new(false, 1),
             started: false,
             card_cell: None,
+            session_expansion: SessionExpansion::default(),
             card_drawn: None,
             card_glide: None,
             heights: HashMap::new(),
@@ -1403,6 +1406,8 @@ impl NotchView {
         }
 
         // --- hover card ---
+        self.session_expansion
+            .retain(card.and_then(|(i, ..)| self.d.cards.get(i)));
         if let Some((i, rect, tail_u, measured)) = card {
             if let Some(m) = self.d.cards.get(i).cloned() {
                 root = root.child(self.card_element(&m, rect, tail_u, measured, theme, cx));
@@ -1622,7 +1627,14 @@ impl NotchView {
             &theme,
             &self.d.settings,
             cx,
-            NotchView::sign_in,
+            CardActions {
+                sign_in: NotchView::sign_in,
+                expansion: &self.session_expansion,
+                toggle_session: |v, account, session, cx| {
+                    v.session_expansion.toggle(account, session);
+                    cx.notify();
+                },
+            },
         )
         .relative()
         .child(probe);
@@ -1849,6 +1861,77 @@ pub(crate) fn glyph_element(g: &Glyph, size: f32, color: Hsla, letters_px: f32) 
     }
 }
 
+/// Align a square SVG to device pixels and move its ring to the same optical centre.
+fn aligned_svg(
+    center: Point<Pixels>,
+    glyph_size: f32,
+    scale: f32,
+) -> (Bounds<Pixels>, Point<Pixels>) {
+    let side = (glyph_size * scale).round().max(1.0);
+    let half = side / 2.0;
+    let x = (f32::from(center.x) * scale - half).round();
+    let y = (f32::from(center.y) * scale - half).round();
+    // GPUI ceilings the atlas dimensions. Stay below the target size if the conversion
+    // to logical pixels rounds up at a fractional DPI.
+    let logical_side = px((side / scale).next_down());
+    (
+        Bounds::new(
+            point(px(x / scale), px(y / scale)),
+            size(logical_side, logical_side),
+        ),
+        point(px((x + half) / scale), px((y + half) / scale)),
+    )
+}
+
+/// Shared face for the notch and taskbar: ring layers and the provider mark.
+pub(crate) fn ring_face(
+    spec: RingSpec,
+    glyph: &Glyph,
+    glyph_size: f32,
+    color: Hsla,
+    letters: f32,
+) -> Div {
+    let svg_path = match glyph {
+        Glyph::Svg(path) => Some(path.clone()),
+        _ => None,
+    };
+    div()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let center = bounds.center();
+                    if let Some(path) = &svg_path {
+                        let (glyph_bounds, center) =
+                            aligned_svg(center, glyph_size, window.scale_factor());
+                        paint_ring(window, center, &spec);
+                        if let Err(err) = window.paint_svg(
+                            glyph_bounds,
+                            path.clone(),
+                            Default::default(),
+                            color,
+                            cx,
+                        ) {
+                            log::warn!("cannot paint provider mark {path}: {err}");
+                        }
+                    } else {
+                        paint_ring(window, center, &spec);
+                    }
+                },
+            )
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full(),
+        )
+        .when(!matches!(glyph, Glyph::Svg(_)), |d| {
+            d.flex()
+                .items_center()
+                .justify_center()
+                .child(glyph_element(glyph, glyph_size, color, letters))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cell_element(
     c: &CellModel,
@@ -1928,27 +2011,12 @@ fn cell_element(
         .h(px(rect.h))
         .opacity(opacity)
         .child(
-            canvas(
-                |_, _, _| {},
-                move |b, _, window, _| paint_ring(window, b.center(), &spec),
-            )
-            .absolute()
-            .left_0()
-            .top_0()
-            .w(px(ring_box))
-            .h(px(ring_box)),
-        )
-        .child(
-            div()
+            ring_face(spec, glyph, glyph_px, glyph_c, letters)
                 .absolute()
                 .left_0()
                 .top_0()
                 .w(px(ring_box))
-                .h(px(ring_box))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(glyph_element(glyph, glyph_px, glyph_c, letters)),
+                .h(px(ring_box)),
         )
         .child(
             div()
@@ -1971,8 +2039,8 @@ fn cell_element(
 
 fn dot_color(theme: &Theme, state: ActivityState) -> Hsla {
     match state {
-        ActivityState::Working => theme.ink,
-        ActivityState::Waiting => theme.watch,
+        ActivityState::Working => theme.success,
+        ActivityState::Waiting => theme.warning,
         ActivityState::Done => theme.ample,
         ActivityState::Idle => theme.track,
     }
@@ -2057,8 +2125,13 @@ fn card_row(r: &Row, s: f32, theme: &Theme, settings: &Settings) -> gpui::Div {
     d
 }
 
-/// Hover card body (shared by the notch and the taskbar strip's card window). `sign_in` is
-/// called from the "Sign in" button with the account id.
+pub(crate) struct CardActions<'a, V: 'static> {
+    pub sign_in: fn(&mut V, String, &mut Context<V>),
+    pub expansion: &'a SessionExpansion,
+    pub toggle_session: fn(&mut V, String, String, &mut Context<V>),
+}
+
+/// Hover card body shared by the notch and the taskbar strip's card window.
 pub(crate) fn card_content<V: 'static>(
     m: &CardModel,
     glyph: &Glyph,
@@ -2066,7 +2139,7 @@ pub(crate) fn card_content<V: 'static>(
     theme: &Theme,
     settings: &Settings,
     cx: &mut Context<V>,
-    sign_in: fn(&mut V, String, &mut Context<V>),
+    actions: CardActions<'_, V>,
 ) -> gpui::Div {
     let note = |text: String| {
         div()
@@ -2149,6 +2222,7 @@ pub(crate) fn card_content<V: 'static>(
     if let Some(sign) = &m.sign_in {
         let id = m.account_id.clone();
         let busy = sign.busy;
+        let sign_in = actions.sign_in;
         d = d.child(
             div()
                 .flex()
@@ -2179,61 +2253,169 @@ pub(crate) fn card_content<V: 'static>(
         );
     }
     if !m.sessions.is_empty() {
-        let mut list = div()
-            .mt(px(12.0 * s))
-            .pt(px(8.0 * s))
-            .border_t_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col();
-        for row in &m.sessions {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0 * s))
-                    .py(px(2.0 * s))
-                    .text_size(px(11.0 * s))
-                    .line_height(px(15.0 * s))
-                    .text_color(theme.foreground)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(6.0 * s))
-                            .h(px(6.0 * s))
-                            .rounded_full()
-                            .bg(dot_color(theme, row.state)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(row.left.clone()))
-                    .when_some(row.right.clone(), |d, r| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_color(theme.muted_foreground)
-                                .child(r),
-                        )
-                    }),
-            );
-        }
-        if let Some(more) = &m.more {
-            list = list.child(
-                div()
-                    .text_size(px(11.0 * s))
-                    .line_height(px(15.0 * s))
-                    .text_color(theme.muted_foreground)
-                    .child(more.clone()),
-            );
-        }
-        d = d.child(list);
+        d = d.child(card_sessions(m, s, theme, cx, &actions));
     }
     d
 }
 
+fn card_sessions<V: 'static>(
+    m: &CardModel,
+    s: f32,
+    theme: &Theme,
+    cx: &mut Context<V>,
+    actions: &CardActions<'_, V>,
+) -> gpui::Div {
+    let mut list = div()
+        .mt(px(12.0 * s))
+        .pt(px(8.0 * s))
+        .border_t_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap(px(3.0 * s))
+        .child(
+            div()
+                .mb(px(2.0 * s))
+                .text_size(px(11.0 * s))
+                .line_height(px(15.0 * s))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(m.session_heading.clone()),
+        );
+    for row in &m.sessions {
+        let expanded = actions.expansion.is_open(&m.account_id, &row.id);
+        let attention = row.state == ActivityState::Waiting;
+        let status_tone = if attention {
+            if theme.dark {
+                theme.warning
+            } else {
+                codenotch_ui_kit::theme::lerp(theme.warning, theme.foreground, 0.55)
+            }
+        } else {
+            theme.muted_foreground
+        };
+        let row_bg = codenotch_ui_kit::theme::lerp(theme.pill, theme.warning, 0.12);
+        let title = div()
+            .flex()
+            .flex_col()
+            .flex_grow()
+            .min_w_0()
+            .child(div().truncate().child(row.title.clone()))
+            .when_some(row.status.clone(), |d, status| {
+                d.child(div().truncate().text_color(status_tone).child(status))
+            });
+        let mut line = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0 * s))
+            .px(px(6.0 * s))
+            .py(px(4.0 * s))
+            .rounded(px(6.0 * s))
+            .text_size(px(11.0 * s))
+            .line_height(px(15.0 * s))
+            .text_color(theme.foreground)
+            .when(attention, |d| d.bg(row_bg))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(5.0 * s))
+                    .h(px(5.0 * s))
+                    .rounded_full()
+                    .bg(dot_color(theme, row.state)),
+            )
+            .child(title)
+            .when_some(row.duration.clone(), |d, duration| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font(figure_font())
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.muted_foreground)
+                        .child(duration),
+                )
+            });
+        if row.detail.is_some() {
+            let account = m.account_id.clone();
+            let session = row.id.clone();
+            let toggle = actions.toggle_session;
+            let hover = if attention {
+                codenotch_ui_kit::theme::lerp(theme.pill, theme.warning, 0.18)
+            } else {
+                theme.accent
+            };
+            line = line.child(
+                div()
+                    .flex_none()
+                    .font_family(theme.fonts.icons)
+                    .text_size(px(9.0 * s))
+                    .text_color(theme.muted_foreground)
+                    .child(if expanded { "\u{E70E}" } else { "\u{E70D}" }),
+            );
+            list = list.child(
+                line.id(gpui::SharedString::from(format!(
+                    "session-detail:{session}"
+                )))
+                .cursor_pointer()
+                .hover(move |st| st.bg(hover))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    toggle(v, account.clone(), session.clone(), cx);
+                })),
+            );
+        } else {
+            list = list.child(line);
+        }
+        if let Some(detail) = row.detail.as_ref().filter(|_| expanded) {
+            list = list.child(
+                div()
+                    .px(px(12.0 * s))
+                    .py(px(5.0 * s))
+                    .text_size(px(11.0 * s))
+                    .line_height(px(16.0 * s))
+                    .text_color(theme.foreground)
+                    .child(detail.clone()),
+            );
+        }
+    }
+    if let Some(more) = &m.more {
+        list = list.child(
+            div()
+                .text_size(px(11.0 * s))
+                .line_height(px(15.0 * s))
+                .text_color(theme.muted_foreground)
+                .child(more.clone()),
+        );
+    }
+    list
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{must_unhide, wants_visible};
+    use super::{aligned_svg, must_unhide, point, px, wants_visible};
+
+    #[test]
+    fn square_marks_share_the_ring_center_at_fractional_dpi() {
+        let center = point(px(38.17), px(21.36));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for glyph_size in [9.4_f32, 14.86, 19.31, 23.7] {
+                let (glyph, ring) = aligned_svg(center, glyph_size, scale);
+                let side = (glyph_size * scale).round();
+                let rendered_side = (f32::from(glyph.size.width) * scale * 2.0).ceil();
+                assert_eq!(rendered_side, side * 2.0);
+                for (origin, snapped, original) in [
+                    (glyph.origin.x, ring.x, center.x),
+                    (glyph.origin.y, ring.y, center.y),
+                ] {
+                    let device_origin = f32::from(origin) * scale;
+                    assert!((device_origin - device_origin.round()).abs() < 0.0001);
+                    assert!(
+                        (f32::from(snapped) * scale - device_origin - side / 2.0).abs() < 0.0001
+                    );
+                    assert!(f32::from(snapped - original).abs() * scale <= 0.5001);
+                }
+            }
+        }
+    }
 
     #[test]
     fn visible_only_when_not_hidden_with_cells() {

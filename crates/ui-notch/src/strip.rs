@@ -14,18 +14,18 @@
 //! just the card and its tail (the rest is click-through).
 //!
 //! **Threading.** Everything runs on the UI thread. A 150 ms timer polls the probe (a cache read)
-//! and the pointer (for the card's close grace); window moves, regions, visibility and z-order
+//! and the pointer (for hover and close grace); window moves, regions, visibility and z-order
 //! fixes are applied from spawned tasks, outside gpui's `App` borrow (see `win32`).
 //!
 //! **Idle cost.** Frames only when something changes or animates (activity arcs step at 10â€“11
 //! fps while an agent works or waits, the press on click).
 
-use crate::card::{card_model, CardCtx, CardModel};
+use crate::card::{card_model, CardCtx, CardModel, SessionExpansion};
 use crate::cell::{cell_model, CellModel};
 use crate::easing;
 use crate::geom::Rect;
 use crate::glyphs::{self, Glyph};
-use crate::notch::{card_content, figure_font, glyph_element};
+use crate::notch::{card_content, figure_font, ring_face, CardActions};
 use crate::reset::{publish_screen, NotchScreen};
 use crate::strip_layout::{self as sl, CardFrame, Slot};
 use crate::taskbar_probe::{self, TaskbarQuery, TaskbarSide, TaskbarStrip};
@@ -36,9 +36,8 @@ use codenotch_ui_kit::metrics::{
     ring_units, CARD_PAD, CARD_RADIUS, RING_BOX, STALE_OPACITY, WEEKLY_ARC_OPACITY,
     WEEKLY_TRACK_OPACITY,
 };
-use codenotch_ui_kit::ring::paint_ring;
 use codenotch_ui_kit::window::{self as kwin, DeviceRect};
-use codenotch_ui_kit::{RingSpec, Theme, UiModel};
+use codenotch_ui_kit::{ArcLayer, RingSpec, Theme, UiModel};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, hsla, point, px, size, AnyElement, App, AppContext, Bounds, Context, Entity, Hsla,
@@ -55,6 +54,8 @@ const CARD_GRACE_MS: f64 = codenotch_ui_kit::metrics::CARD_CLOSE_GRACE_MS as f64
 const PRESS_MS: f64 = 300.0;
 const PRESS_MAX_MS: f64 = 6000.0;
 const PRESS_SCALE: f32 = 0.93;
+const STRIP_STROKE_UNITS: f32 = 3.5;
+const STRIP_GLYPH_UNITS: f32 = ring_units::GLYPH + 2.0;
 /// Strip height assumed before the first measurement (a 48 px taskbar less its insets).
 const DEFAULT_HEIGHT: f32 = 42.0;
 
@@ -144,6 +145,7 @@ pub(crate) struct StripView {
     pending: WinOps,
     slots: Vec<Slot>,
     hover: Option<usize>,
+    suspend_hover: bool,
     left_at: Option<f64>,
     down: Option<usize>,
     presses: Vec<(String, f64)>,
@@ -219,6 +221,7 @@ impl StripView {
             pending: WinOps::default(),
             slots: Vec::new(),
             hover: None,
+            suspend_hover: false,
             left_at: None,
             down: None,
             presses: Vec::new(),
@@ -414,6 +417,7 @@ impl StripView {
                 if self.hover.take().is_some() {
                     self.push_card(cx);
                 }
+                self.suspend_hover = false;
             }
         }
         self.check_card(now, cx);
@@ -430,6 +434,9 @@ impl StripView {
         }
         cx.spawn(async move |_, _| {
             ops.apply(hwnd);
+            if ops.styles {
+                remove_window_border(hwnd);
+            }
             if above {
                 keep_above_taskbar(hwnd);
             }
@@ -461,12 +468,24 @@ impl StripView {
     // Pointer
     // -----------------------------------------------------------------------------------------
 
-    fn on_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let i = sl::slot_at(&self.slots, f32::from(e.position.x));
+    fn on_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place.is_none()
+            || e.position.y < px(0.)
+            || e.position.y >= window.viewport_size().height
+        {
+            return;
+        }
+        if let Some(i) = sl::slot_at(&self.slots, f32::from(e.position.x)) {
+            self.hover_cell(i, cx);
+        }
+    }
+
+    fn hover_cell(&mut self, i: usize, cx: &mut Context<Self>) {
         self.left_at = None;
-        if i.is_some() && i != self.hover {
-            self.hover = i;
+        if !self.suspend_hover && self.hover != Some(i) {
+            self.hover = Some(i);
             self.push_card(cx);
+            cx.notify();
         }
     }
 
@@ -489,8 +508,10 @@ impl StripView {
     }
 
     fn on_right(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.suspend_hover = true;
         self.hover = None;
         self.push_card(cx);
+        cx.notify();
         self.send(Command::OpenSettings, cx);
     }
 
@@ -507,20 +528,45 @@ impl StripView {
     // Hover card
     // -----------------------------------------------------------------------------------------
 
-    /// Close the card once the pointer has been off both the strip and the card for the grace.
+    /// Poll native hover as well as mouse events: the non-activating strip can sit above an
+    /// Explorer input surface without receiving a GPUI mouse move.
     fn check_card(&mut self, now: f64, cx: &mut Context<Self>) {
-        if self.hover.is_none() {
-            self.left_at = None;
-            return;
-        }
         let Some((x, y)) = win32::cursor_pos() else {
             return;
         };
-        let mut hot: Vec<DeviceRect> = self.applied.into_iter().collect();
-        if let Some((_, card)) = &self.card {
-            hot.extend(card.read(cx).hot_screen());
+        let target = self.place.zip(self.hwnd).and_then(|(p, hwnd)| {
+            let client = win32::client_rect(hwnd)?;
+            let i = sl::slot_at_screen(&self.slots, client, p.dpi, (x, y))?;
+            Some((p, hwnd, i))
+        });
+        if let Some((p, hwnd, i)) = target {
+            cx.spawn(async move |this, cx| {
+                // WindowFromPoint may synchronously send a native hit-test message.
+                let over = strip_or_taskbar_at(hwnd, x, y);
+                let _ = this.update(cx, |v, cx| {
+                    if v.place == Some(p) && win32::cursor_pos() == Some((x, y)) {
+                        if over {
+                            v.hover_cell(i, cx);
+                        } else {
+                            v.check_card_exit(now, x, y, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
         }
-        if hot.iter().any(|r| r.contains(x, y)) {
+        self.check_card_exit(now, x, y, cx);
+    }
+
+    fn check_card_exit(&mut self, now: f64, x: i32, y: i32, cx: &mut Context<Self>) {
+        self.suspend_hover = false;
+        if self.hover.is_none()
+            || self
+                .card
+                .as_ref()
+                .is_some_and(|(_, card)| card.read(cx).contains(x, y))
+        {
             self.left_at = None;
             return;
         }
@@ -529,6 +575,7 @@ impl StripView {
             self.hover = None;
             self.left_at = None;
             self.push_card(cx);
+            cx.notify();
         }
     }
 
@@ -599,13 +646,14 @@ impl StripView {
         let strip = cx.entity().downgrade();
         let mut entity = None;
         let opened = cx.open_window(opts, |_, cx| {
-            let e = cx.new(|_| CardView::new(strip));
+            // GPUI draws once while opening a window. Give that first draw the content even
+            // though the card's native window is still hidden.
+            let e = cx.new(|_| CardView::new(strip, state));
             entity = Some(e.clone());
             e
         });
         match (opened, entity) {
             (Ok(handle), Some(e)) => {
-                e.update(cx, |c, cx| c.set(Some(state), cx));
                 self.card = Some((handle, e));
             }
             (Err(err), _) => log::warn!("taskbar strip: cannot open the card window: {err}"),
@@ -697,7 +745,7 @@ impl Render for StripView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right));
         if visible {
-            let (track, hole) = strip_tones(&self.d.theme);
+            let track = strip_track(&self.d.theme);
             for (i, (c, slot)) in self.d.cells.iter().zip(self.slots.iter()).enumerate() {
                 let pressed = self.presses.iter().any(|(id, _)| *id == c.account_id);
                 let glyph = self
@@ -709,7 +757,6 @@ impl Render for StripView {
                 let look = Look {
                     theme: &self.d.theme,
                     track,
-                    hole,
                     settings: &self.d.settings,
                 };
                 root = root.child(strip_cell(
@@ -770,12 +817,9 @@ impl Render for StripView {
 struct Look<'a> {
     theme: &'a Theme,
     track: Hsla,
-    hole: Hsla,
     settings: &'a Settings,
 }
 
-/// Track and hole over the taskbar: the notch's greys sit on its black pill, here they become
-/// white (dark) or black (light) at the same strength over whatever the taskbar shows.
 /// The strip sits on the taskbar, so its colours follow the taskbar's light/dark mode when known
 /// (the app theme may be forced the other way); `card` (the app theme) is the fallback.
 fn strip_theme(light_taskbar: Option<bool>, card: Theme) -> Theme {
@@ -786,15 +830,8 @@ fn strip_theme(light_taskbar: Option<bool>, card: Theme) -> Theme {
     }
 }
 
-fn strip_tones(theme: &Theme) -> (Hsla, Hsla) {
-    if theme.dark {
-        (
-            hsla(0.0, 0.0, 1.0, 48.0 / 255.0),
-            hsla(0.0, 0.0, 1.0, 42.0 / 255.0),
-        )
-    } else {
-        (hsla(0.0, 0.0, 0.0, 0.16), hsla(0.0, 0.0, 1.0, 1.0))
-    }
+fn strip_track(theme: &Theme) -> Hsla {
+    hsla(0.0, 0.0, if theme.dark { 1.0 } else { 0.0 }, 0.10)
 }
 
 /// One cell: the notch's ring (track, reading, weekly ring, activity arc), glyph and figure,
@@ -823,11 +860,14 @@ fn strip_cell(
     let k = sl::UNITS * unit / RING_BOX;
     let track = fade(look.track);
     let main_c = fade(theme.usage_color(c.main.map(|a| a.used), settings));
-    let mut spec = RingSpec::notch(k).hole(fade(look.hole)).main(
+    let mut main = ArcLayer::new(
+        ring_units::MAIN_R * unit,
+        STRIP_STROKE_UNITS * unit,
         c.main.map_or(0.0, |a| a.fraction),
         main_c,
-        track,
     );
+    main.track = Some(track);
+    let mut spec = RingSpec::notch(k).layer(main);
     if let Some(wk) = c.weekly {
         let wc = fade(
             theme
@@ -860,7 +900,7 @@ fn strip_cell(
         _ => spec,
     };
     let ring_box = sl::UNITS * unit;
-    let glyph_px = ring_units::GLYPH * unit;
+    let glyph_px = STRIP_GLYPH_UNITS * unit;
     let glyph_c = if c.dim_glyph {
         theme.ink2.opacity(STALE_OPACITY)
     } else {
@@ -868,25 +908,12 @@ fn strip_cell(
     };
     let letters = 20.0 * unit;
     let (left, top) = (slot.cx - ring_box / 2.0, slot.cy - ring_box / 2.0);
-    let ring = canvas(
-        |_, _, _| {},
-        move |b, _, window, _| paint_ring(window, b.center(), &spec),
-    )
-    .absolute()
-    .left(px(left))
-    .top(px(top))
-    .w(px(ring_box))
-    .h(px(ring_box));
-    let mark = div()
+    let face = ring_face(spec, glyph, glyph_px, glyph_c, letters)
         .absolute()
         .left(px(left))
         .top(px(top))
         .w(px(ring_box))
-        .h(px(ring_box))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(glyph_element(glyph, glyph_px, glyph_c, letters));
+        .h(px(ring_box));
     let figure = div()
         .absolute()
         .left(px(slot.text_x))
@@ -905,8 +932,7 @@ fn strip_cell(
         .left_0()
         .top_0()
         .size_full()
-        .child(ring)
-        .child(mark)
+        .child(face)
         .child(figure)
         .into_any_element()
 }
@@ -929,6 +955,7 @@ struct CardState {
 pub(crate) struct CardView {
     strip: WeakEntity<StripView>,
     state: Option<CardState>,
+    session_expansion: SessionExpansion,
     hwnd: Option<isize>,
     heights: HashMap<String, f32>,
     applied_rect: Option<DeviceRect>,
@@ -940,10 +967,11 @@ pub(crate) struct CardView {
 }
 
 impl CardView {
-    fn new(strip: WeakEntity<StripView>) -> Self {
+    fn new(strip: WeakEntity<StripView>, state: CardState) -> Self {
         Self {
             strip,
-            state: None,
+            state: Some(state),
+            session_expansion: SessionExpansion::default(),
             hwnd: None,
             heights: HashMap::new(),
             applied_rect: None,
@@ -955,16 +983,14 @@ impl CardView {
     }
 
     fn set(&mut self, state: Option<CardState>, cx: &mut Context<Self>) {
+        self.session_expansion
+            .retain(state.as_ref().map(|s| &s.model));
         self.state = state;
         cx.notify();
     }
 
-    fn hot_screen(&self) -> Vec<DeviceRect> {
-        if self.applied_visible == Some(true) {
-            self.hot.clone()
-        } else {
-            Vec::new()
-        }
+    fn contains(&self, x: i32, y: i32) -> bool {
+        self.applied_visible == Some(true) && self.hot.iter().any(|r| r.contains(x, y))
     }
 
     fn sign_in(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1019,12 +1045,14 @@ impl Render for CardView {
             let max_h = (st.frame.h - crate::dims::TAIL_LEN * s).max(40.0 * s);
             let mid = id.clone();
             let probe = canvas(
-                move |b, window, _| {
+                move |b, _, cx| {
                     let h = (f32::from(b.size.height) + 2.0 * pad).min(max_h);
                     if known.is_none_or(|k| (k - h).abs() > 0.5) {
                         let weak = weak.clone();
                         let id = mid.clone();
-                        window.on_next_frame(move |_, cx| {
+                        // Applying an empty window region can suppress the next native frame.
+                        // Publish the measurement at the end of this render instead.
+                        cx.defer(move |cx| {
                             let _ = weak.update(cx, |v, cx| {
                                 v.heights.insert(id, h);
                                 cx.notify();
@@ -1045,7 +1073,14 @@ impl Render for CardView {
                 &st.theme,
                 &st.settings,
                 cx,
-                CardView::sign_in,
+                CardActions {
+                    sign_in: CardView::sign_in,
+                    expansion: &self.session_expansion,
+                    toggle_session: |v, account, session, cx| {
+                        v.session_expansion.toggle(account, session);
+                        cx.notify();
+                    },
+                },
             )
             .relative()
             .child(probe);
@@ -1119,6 +1154,54 @@ fn card_box(card: Rect, color: Hsla, s: f32, content: gpui::Div) -> impl IntoEle
 // ---------------------------------------------------------------------------------------------
 // Win32 bits (UI thread, outside gpui's borrow)
 // ---------------------------------------------------------------------------------------------
+
+/// Hover the strip even when Explorer receives its pointer events. A window above both
+/// surfaces (for example Start or a context menu) wins.
+#[cfg(windows)]
+fn strip_or_taskbar_at(hwnd: isize, x: i32, y: i32) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetAncestor, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    };
+    unsafe {
+        if IsWindowVisible(hwnd as HWND) == 0 {
+            return false;
+        }
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        root == hwnd as HWND
+            || (!root.is_null()
+                && root == FindWindowW(windows_sys::w!("Shell_TrayWnd"), std::ptr::null()))
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_or_taskbar_at(_: isize, _: i32, _: i32) -> bool {
+    true
+}
+
+/// Ask Windows 11 to omit the frame on our transparent taskbar overlay.
+#[cfg(windows)]
+fn remove_window_border(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_BORDER_COLOR as u32,
+            (&DWMWA_COLOR_NONE as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_window_border(_: isize) {}
 
 /// When the taskbar is above `hwnd` in the z-order, re-insert `hwnd` directly above it. Never
 /// touches the taskbar itself.
@@ -1209,10 +1292,10 @@ mod tests {
 
     #[test]
     fn tones_follow_the_theme() {
-        let (track, hole) = strip_tones(&Theme::dark());
-        assert!(track.l > 0.9 && track.a < 0.25 && hole.a < 0.25);
-        let (track, hole) = strip_tones(&Theme::light());
-        assert!(track.l < 0.1 && (hole.a - 1.0).abs() < 1e-6);
+        let track = strip_track(&Theme::dark());
+        assert!(track.l > 0.9 && track.a < 0.15);
+        let track = strip_track(&Theme::light());
+        assert!(track.l < 0.1 && track.a < 0.15);
     }
 
     #[test]

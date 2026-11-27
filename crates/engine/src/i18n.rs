@@ -13,6 +13,10 @@ pub static FR: &[(&str, &str)] = &[
         "Seuls les liens web peuvent être ouverts.",
     ),
     ("Unknown account.", "Compte inconnu."),
+    (
+        "An account with this email is already configured for this provider.",
+        "Un compte avec cette adresse e-mail est déjà configuré pour ce fournisseur.",
+    ),
     ("No account to preview.", "Aucun compte à prévisualiser."),
     ("Test message sent.", "Message de test envoyé."),
     ("Hooks installed.", "Hooks installés."),

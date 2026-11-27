@@ -253,6 +253,8 @@ pub static FR: &[(&str, &str)] = &[
     ("Tokens per day, by provider", "Jetons par jour, par fournisseur"),
     ("Tokens per day, by model", "Jetons par jour, par modèle"),
     ("Activity", "Activité"),
+    ("Monitoring", "Suivi"),
+    ("Preferences", "Préférences"),
     ("Tokens per day over the last 12 months", "Jetons par jour sur les 12 derniers mois"),
     ("Tokens per day over the last {n} weeks", "Jetons par jour sur les {n} dernières semaines"),
     ("No activity", "Aucune activité"),

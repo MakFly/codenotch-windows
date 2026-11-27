@@ -17,6 +17,7 @@ use codenotch_core::analytics::AnalyticsDetail;
 use codenotch_core::format;
 use codenotch_core::{AnalyticsSummary, Command, Lang, Snapshot};
 use codenotch_ui_kit::metrics::SETTINGS_STATS_MAX_W;
+use codenotch_ui_kit::theme::lerp;
 use codenotch_ui_kit::{AreaChart, ChartSeries, HoverGrid, Theme, TipContent, TipRow};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -150,7 +151,7 @@ fn arrow(trend: Option<Trend>) -> Option<Div> {
 
 /// Outline badge (shadcn `Badge variant="outline"`): `rounded-md`, 1 px border, 12 px medium,
 /// muted, with the trend arrow.
-fn trend_badge(t_: &Theme, lang: Lang, delta: f64) -> Div {
+fn trend_badge(t_: &Theme, lang: Lang, delta: f64, text_color: gpui::Hsla) -> Div {
     div()
         .flex_none()
         .flex()
@@ -163,7 +164,7 @@ fn trend_badge(t_: &Theme, lang: Lang, delta: f64) -> Div {
         .border_color(t_.border)
         .text_size(px(CAPTION))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(t_.muted_foreground)
+        .text_color(text_color)
         .whitespace_nowrap()
         .children(arrow(Some(Trend::of(delta))))
         .child(stats::signed_pct(lang, delta))
@@ -171,8 +172,14 @@ fn trend_badge(t_: &Theme, lang: Lang, delta: f64) -> Div {
 
 /// A KPI card: label (14 px muted) and value (30 px semibold, 24 px when narrow) with the
 /// trend badge on the right; footer: an interpretation line (medium) and the context (muted).
-/// Light: the card fades from `card` to 5 % `primary` at the bottom, as in the block.
+/// The metric's accent carries into a light wash on its card surface.
 fn kpi_card(t_: &Theme, lang: Lang, k: Kpi, value_px: f32, days: u32) -> Div {
+    let accent = k.color.filter(|_| k.value != format::DASH);
+    let muted = if !t_.dark {
+        lerp(t_.muted_foreground, t_.foreground, 0.12)
+    } else {
+        t_.muted_foreground
+    };
     let (lead, lead_trend, context) = match k.delta {
         Some(d) => {
             let trend = Trend::of(d);
@@ -215,18 +222,18 @@ fn kpi_card(t_: &Theme, lang: Lang, k: Kpi, value_px: f32, days: u32) -> Div {
                     div()
                         .text_size(px(FONT))
                         .line_height(px(22.))
-                        .text_color(t_.muted_foreground)
+                        .text_color(muted)
                         .whitespace_nowrap()
                         .child(k.label),
                 )
-                .children(k.delta.map(|d| trend_badge(t_, lang, d).ml_auto())),
+                .children(k.delta.map(|d| trend_badge(t_, lang, d, muted).ml_auto())),
         )
         .child(
             div()
                 .text_size(px(value_px))
                 .line_height(px(value_px + 6.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(k.color.unwrap_or(t_.foreground))
+                .text_color(accent.unwrap_or(t_.foreground))
                 .truncate()
                 .child(k.value),
         );
@@ -250,11 +257,7 @@ fn kpi_card(t_: &Theme, lang: Lang, k: Kpi, value_px: f32, days: u32) -> Div {
             )
         })
         .when(!context.is_empty(), |d| {
-            d.child(
-                div()
-                    .text_color(t_.muted_foreground)
-                    .child(context.join(" · ")),
-            )
+            d.child(div().text_color(muted).child(context.join(" · ")))
         });
     // min-width 0: a grid track never grows to a text's unwrapped width.
     let base = card(t_)
@@ -263,15 +266,18 @@ fn kpi_card(t_: &Theme, lang: Lang, k: Kpi, value_px: f32, days: u32) -> Div {
         .p(px(CARD_PAD))
         .child(header)
         .child(footer);
-    if t_.dark {
-        base
-    } else {
-        let tint = codenotch_ui_kit::theme::lerp(t_.card, t_.primary, 0.05);
-        base.bg(linear_gradient(
+    match accent {
+        Some(color) => base.bg(linear_gradient(
+            180.0,
+            linear_color_stop(lerp(t_.card, color, if t_.dark { 0.11 } else { 0.06 }), 0.0),
+            linear_color_stop(t_.card, 1.0),
+        )),
+        None if !t_.dark => base.bg(linear_gradient(
             180.0,
             linear_color_stop(t_.card, 0.0),
-            linear_color_stop(tint, 1.0),
-        ))
+            linear_color_stop(lerp(t_.card, t_.primary, 0.05), 1.0),
+        )),
+        None => base,
     }
 }
 
@@ -280,6 +286,7 @@ struct Habit {
     label: String,
     value: String,
     subs: Vec<String>,
+    color: Option<gpui::Hsla>,
 }
 
 impl Habit {
@@ -288,12 +295,19 @@ impl Habit {
             label: label.to_string(),
             value,
             subs,
+            color: None,
         }
+    }
+
+    fn color(mut self, color: gpui::Hsla) -> Self {
+        self.color = Some(color);
+        self
     }
 }
 
 /// Label, value (20 px semibold) and one-line muted sub-lines of a secondary figure.
 fn habit_cell(t_: &Theme, h: Habit) -> Div {
+    let accent = h.color.filter(|_| h.value != format::DASH);
     div()
         .flex()
         .flex_col()
@@ -314,7 +328,7 @@ fn habit_cell(t_: &Theme, h: Habit) -> Div {
                 .text_size(px(20.))
                 .line_height(px(28.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t_.foreground)
+                .text_color(accent.unwrap_or(t_.foreground))
                 .truncate()
                 .child(h.value),
         )
@@ -720,6 +734,7 @@ impl SettingsView {
                 t(lang, "API-equivalent cost"),
                 logic::cost_text(k.totals.cost_usd, unpriced, usd),
             )
+            .color(Some(t_.analytics_cost))
             .delta(k.cost_delta)
             .lead(logic::cost_text(k.totals.cost_usd, unpriced, eur), None)
             .context(if unpriced > 0 {
@@ -729,6 +744,7 @@ impl SettingsView {
             })
             .note(unpriced_note),
             Kpi::new(t(lang, "Tokens"), stats::tok(lang, tk.total()))
+                .color(Some(t_.analytics_tokens))
                 .delta(k.tokens_delta)
                 .lead(
                     format!(
@@ -745,6 +761,7 @@ impl SettingsView {
                 t(lang, "Monthly projection"),
                 logic::cost_text(k.monthly_projection, unpriced, usd),
             )
+            .color(Some(t_.analytics_cost))
             .lead(
                 tf(
                     lang,
@@ -773,7 +790,13 @@ impl SettingsView {
                     }
                 }),
             )
-            .color(ratio.filter(|r| r.ratio >= 1.0).map(|_| t_.success))
+            .color(ratio.map(|r| {
+                if r.ratio >= 1.0 {
+                    t_.analytics_plan_positive
+                } else {
+                    t_.analytics_plan_below
+                }
+            }))
             .lead(plan_lead.0.to_string(), plan_lead.1)
             .context(plan_sub.to_string()),
         ];
@@ -815,7 +838,8 @@ impl SettingsView {
                     t(lang, "Cache write"),
                     stats::tok(lang, tk.cache_write)
                 )],
-            ),
+            )
+            .color(t_.analytics_cache),
             Habit::new(
                 t(lang, "Cost per active day"),
                 k.cost_per_active_day
@@ -828,7 +852,8 @@ impl SettingsView {
                         ("total", &k.period_days.to_string()),
                     ],
                 )],
-            ),
+            )
+            .color(t_.analytics_cost),
             Habit::new(
                 t(lang, "Pace"),
                 k.tokens_per_active_hour.map_or_else(dash, |n| {
