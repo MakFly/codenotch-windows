@@ -407,7 +407,7 @@ pub struct Settings {
     pub discord_enabled: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
-    /// Tray tooltip shows the percentages.
+    /// Show the highest usage as a bar on the tray icon.
     #[serde(default = "default_true")]
     pub tray_shows_usage: bool,
     /// Global hotkey, e.g. "Ctrl+Alt+N". `None` = no hotkey (serialised as `null`).

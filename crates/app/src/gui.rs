@@ -45,6 +45,8 @@ pub struct Launch {
     pub updated_from: Option<String>,
     /// Arguments to start a new version with after an update.
     pub args: Vec<String>,
+    /// A development copy supervised by the Bun reloader.
+    pub hot_reload: bool,
 }
 
 /// UI-thread resources released, in order, when the app quits.
@@ -272,6 +274,7 @@ fn run_demo_commands(
     theme: Option<ThemeMode>,
     paths: Paths,
     args: Vec<String>,
+    hot_reload: bool,
 ) {
     let (tx, msgs) = std::sync::mpsc::channel::<DemoMsg>();
     {
@@ -293,7 +296,11 @@ fn run_demo_commands(
         .name("codenotch-demo".into())
         .spawn(move || {
             let mut demo = demo_snapshot(detected_demo(codenotch_core::now_secs()), theme);
-            let updater = demo_updater(&paths, &demo.config.settings, args, tx);
+            let updater = if hot_reload {
+                None
+            } else {
+                demo_updater(&paths, &demo.config.settings, args, tx)
+            };
             if let Some(u) = &updater {
                 demo.update = codenotch_core::UpdateState::Idle;
                 demo.update_checked_at = None;
@@ -437,7 +444,7 @@ pub fn run(
     let welcome = !demo && config.needs_welcome();
 
     Application::new()
-        .with_assets(codenotch_ui_notch::Assets::new())
+        .with_assets(codenotch_ui_notch::Assets::new().with_fallback(crate::icon::Assets))
         .run(move |cx: &mut App| {
             codenotch_ui_kit::init(cx);
             codenotch_ui_notch::set_backdrop_sampler(codenotch_platform::backdrop::luminance);
@@ -464,7 +471,14 @@ pub fn run(
             let shell = Rc::new(RefCell::new(Shell::default()));
 
             if demo {
-                run_demo_commands(rx, sink, demo_theme, paths.clone(), launch.args.clone());
+                run_demo_commands(
+                    rx,
+                    sink,
+                    demo_theme,
+                    paths.clone(),
+                    launch.args.clone(),
+                    launch.hot_reload,
+                );
                 if preview_reset {
                     // Answered after the demo thread has published its snapshot.
                     let _ = tx.send(Command::PreviewResetCard);
@@ -477,7 +491,7 @@ pub fn run(
                     hook_exe: hook_exe(),
                     storage_error: storage_error.clone(),
                     update: codenotch_engine::UpdateOptions {
-                        enabled: true,
+                        enabled: !launch.hot_reload,
                         args: launch.args.clone(),
                         ..Default::default()
                     },
@@ -495,10 +509,19 @@ pub fn run(
                 }
             }
 
-            // One-shot events for the app shell (the notch and the settings window subscribe to
-            // `Notice` / `ResetDetected` themselves).
+            // One-shot events for the app shell. The notch handles `ResetDetected` separately.
             cx.subscribe(&model, |model, event: &Event, cx| match event {
                 Event::OpenSettings => codenotch_ui_settings::open(model, cx),
+                Event::Notice(text) => {
+                    if codenotch_ui_settings::is_in_use(cx)
+                        && codenotch_ui_settings::show_notice(text, cx)
+                    {
+                        return;
+                    }
+                    if !codenotch_ui_notch::show_notice(text, cx) {
+                        codenotch_ui_settings::show_notice(text, cx);
+                    }
+                }
                 Event::Quit => {
                     let restarting = matches!(
                         model.read(cx).snapshot.update,
@@ -536,7 +559,7 @@ pub fn run(
             // Tray (UI thread only) and hotkey.
             {
                 let mut s = shell.borrow_mut();
-                s.tray = match Tray::new() {
+                s.tray = match Tray::new(crate::icon::tray_artwork) {
                     Ok(mut t) => {
                         t.update(&snapshot);
                         Some(t)
@@ -658,5 +681,26 @@ pub fn run(
                 })
                 .detach();
             }
+
+            if launch.hot_reload {
+                quit_when_hot_reloader_disconnects(cx);
+            }
         });
+}
+
+fn quit_when_hot_reloader_disconnects(cx: &mut App) {
+    // The reloader closes stdin to use the normal app shutdown, including the engine flush.
+    let reader = std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    });
+    cx.spawn(async move |cx| {
+        while !reader.is_finished() {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+        let _ = reader.join();
+        let _ = cx.update(|cx| cx.quit());
+    })
+    .detach();
 }

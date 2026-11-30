@@ -41,6 +41,7 @@ fn session(id: &str, title: &str, state: ActivityState, since: i64, detail: &str
         since,
         cost: Some(0.42),
         detail: Some(detail.into()),
+        prompt: None,
     }
 }
 

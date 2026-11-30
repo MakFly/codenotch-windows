@@ -5,8 +5,8 @@
 //!   toggles it), then Quit CodeNotch. Opens on left and right click. Rebuilt only when an
 //!   entry changed (language, game-mode switch).
 //! * Tooltip: "CodeNotch — Claude 61% · Codex 23%" (see [`model::tooltip_text`]).
-//! * Icon: drawn in code ([`icon`]); with `trayShowsUsage` it shows the worst headline
-//!   percentage coloured by grade.
+//! * Icon: application artwork; with `trayShowsUsage` it has a bar showing the worst
+//!   headline percentage, coloured by grade.
 //!
 //! Call [`Tray::update`] on every snapshot (and periodically: the icon follows the figures).
 
@@ -38,13 +38,14 @@ pub struct Tray {
     menus: [Option<Menu>; 2],
     tooltip: String,
     icon_key: (icon::IconSpec, u32),
+    artwork: fn(u32) -> Result<Vec<u8>>,
 }
 
 impl Tray {
     /// Create the tray icon with the plain mark and a "waiting" menu.
-    pub fn new() -> Result<Tray> {
+    pub fn new(artwork: fn(u32) -> Result<Vec<u8>>) -> Result<Tray> {
         let size = icon_size();
-        let image = make_icon(&icon::IconSpec::MARK, size)?;
+        let image = make_icon(artwork, &icon::IconSpec::MARK, size)?;
         let tooltip = format!("CodeNotch v{}", codenotch_core::VERSION);
         let entries = model::menu_model(
             &Snapshot::from_config(Default::default(), 0),
@@ -66,6 +67,7 @@ impl Tray {
             menus: [Some(menu), None],
             tooltip,
             icon_key: (icon::IconSpec::MARK, size),
+            artwork,
         })
     }
 
@@ -95,7 +97,7 @@ impl Tray {
 
         let key = (icon::icon_spec(snapshot), icon_size());
         if key != self.icon_key {
-            match make_icon(&key.0, key.1).and_then(|img| {
+            match make_icon(self.artwork, &key.0, key.1).and_then(|img| {
                 self.icon
                     .set_icon(Some(img))
                     .map_err(|e| Error::other(format!("tray icon: {e}")))
@@ -146,9 +148,17 @@ fn build_menu(entries: &[MenuEntry]) -> Result<Menu> {
     Ok(menu)
 }
 
-fn make_icon(spec: &icon::IconSpec, size: u32) -> Result<Icon> {
-    Icon::from_rgba(icon::rasterize(spec, size), size, size)
-        .map_err(|e| Error::other(format!("bad tray icon: {e}")))
+fn make_icon(
+    artwork: fn(u32) -> Result<Vec<u8>>,
+    spec: &icon::IconSpec,
+    size: u32,
+) -> Result<Icon> {
+    let mut rgba = artwork(size)?;
+    if rgba.len() != (size * size * 4) as usize {
+        return Err(Error::other("incorrect tray artwork size"));
+    }
+    icon::draw_usage_bar(&mut rgba, spec, size);
+    Icon::from_rgba(rgba, size, size).map_err(|e| Error::other(format!("bad tray icon: {e}")))
 }
 
 /// Small-icon size for the current DPI, snapped to 16/20/24/32.

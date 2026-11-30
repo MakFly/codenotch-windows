@@ -43,6 +43,9 @@ use view::SettingsView;
 /// check it against `codenotch_platform::hotkey::parse`.
 pub use logic::{normalize_hotkey, FieldError};
 
+/// Embedded app mark supplied by the host application's asset source.
+pub const SIDEBAR_LOGO_ASSET: &str = "brand/codenotch.png";
+
 /// Open (or focus) the settings window. Opens on the last page shown in this session
 /// (Accounts the first time). Focusing an open window keeps its current page.
 pub fn open(model: Entity<UiModel>, cx: &mut App) {
@@ -70,6 +73,20 @@ pub fn is_in_use(cx: &mut App) -> bool {
     handle
         .update(cx, |_, window, _| window.is_window_active())
         .unwrap_or(false)
+}
+
+/// Show a notice in the settings window if it is open.
+pub fn show_notice(text: &str, cx: &mut App) -> bool {
+    let view = cx
+        .default_global::<SettingsWindow>()
+        .open
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade());
+    let Some(view) = view else {
+        return false;
+    };
+    view.update(cx, |view, cx| view.notice(text, cx));
+    true
 }
 
 /// Pages of the window.
