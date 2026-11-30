@@ -281,7 +281,7 @@ codenotch [--settings | --settings-page=<page> | --demo [--theme=<mode>] | --onc
 | `--demo` | GUI on made-up figures for the providers found on this PC. No engine, no network, no single-instance lock. `--theme=light\|dark\|system` forces the theme. |
 | `--once` | Fetch every enabled account once, print one line each, exit. Writes nothing. |
 | `doctor` (or `--doctor`) | Print what the app sees on this machine (presence only, never a secret), exit. |
-| `--version` (or `-V`) | Print `codenotch 0.1.0`, exit. |
+| `--version` (or `-V`) | Print `codenotch 0.2.0`, exit. |
 | `--help` (or `-h`) | Print the version and the usage, exit. |
 | `--updated-from=<version>`, `--wait-pid=<pid>` | Set by the self-updater when it restarts the app. Not for manual use. |
 

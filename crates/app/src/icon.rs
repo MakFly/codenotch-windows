@@ -30,7 +30,9 @@ pub(crate) fn tray_artwork(size: u32) -> Result<Vec<u8>> {
         .get(6..6 + count * 16)
         .and_then(|entries| {
             entries
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .find(|e| u32::from(e[0]) == size && u32::from(e[1]) == size)
         })
         .and_then(|entry| {
@@ -74,7 +76,7 @@ mod tests {
         let width = info.width as usize;
 
         // Clip stray edge pixels around the transparent squircle without touching the source.
-        for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = (i % width) as i32;
             let y = (i / width) as i32;
             let dx = x - x.clamp(257, 993);
@@ -187,7 +189,9 @@ mod tests {
             assert_eq!(rgba.len(), (size * size * 4) as usize);
             assert_eq!(rgba[3], 0);
             assert!(rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0] > 180 && p[1] < 110 && p[3] >= 240));
         }
     }

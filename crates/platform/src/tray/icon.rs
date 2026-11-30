@@ -158,7 +158,7 @@ mod tests {
             draw_usage_bar(&mut rgba, &spec, size);
             let above_bar = (13 * size / 16 * size * 4) as usize;
             assert_eq!(&rgba[..above_bar], &base[..above_bar]);
-            assert!(rgba.chunks_exact(4).any(|p| p == RED));
+            assert!(rgba.as_chunks::<4>().0.contains(&RED));
             assert_eq!(
                 px(&rgba, size, size - 1, size - 1),
                 [0xe7, 0x4d, 0x25, 0xff]
