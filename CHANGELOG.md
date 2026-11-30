@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-11-30
 
 ### Added
 
@@ -15,6 +15,25 @@
 - One-line PowerShell installer (`install.ps1`): `irm …/install.ps1 | iex` installs or updates to
   `%LOCALAPPDATA%\Programs\CodeNotch` after checking size and SHA-256, adds a Start Menu shortcut
   and starts the app; `CODENOTCH_UNINSTALL=1` removes it again (data kept).
+- Dev workflow: Bun hot reload (`scripts/hot.ts`, replaces `scripts/dev.ps1`), a leaner dev
+  profile (line-tables-only debug info, no incremental state) and `make clean-dev` to drop debug
+  and test artifacts while keeping release builds and `dist\`.
+
+### Changed
+
+- Desktop UI refresh: new app icon and settings logo, refreshed settings navigation, widgets,
+  pages and toasts, analytics accents, compact session details in the hover card, and reworked
+  taskbar strip rendering and hover behaviour.
+- The notification-area icon shows the highest usage as a bar instead of a percentage badge; the
+  tooltip lists the exact percentages (`trayShowsUsage`).
+- Statistics: the "Last N days" summary card is now "Paid vs used": the plan price and the
+  API-equivalent cost over the period as two bars on one scale, the ×N value ratio as the card's
+  prominent figure, and six figure rows (tokens, sessions, cache hit rate, monthly projection,
+  cost per active day, active days). English and French.
+
+### Fixed
+
+- Account discovery no longer adds a duplicate provider account for an email already configured.
 
 ## 0.1.0 — 2026-11-12
 

@@ -1630,13 +1630,13 @@ mod gate_tests {
         let pending_key = discovery::profile_key(&distinct, &e.opts.env);
         e.pending_claude.insert(pending_key.clone());
         e.handle(Msg::Discovered(vec![duplicate.clone(), distinct.clone()]));
-        assert_eq!(e.snap.config.accounts, [original.clone()]);
+        assert_eq!(e.snap.config.accounts, std::slice::from_ref(&original));
 
         e.handle(Msg::ClaudeAddFinished {
             account: Box::new(duplicate),
             result: Ok(()),
         });
-        assert_eq!(e.snap.config.accounts, [original.clone()]);
+        assert_eq!(e.snap.config.accounts, std::slice::from_ref(&original));
         assert!(notices(&events)
             .iter()
             .any(|notice| notice.contains("already configured")));
