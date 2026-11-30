@@ -979,20 +979,8 @@ impl RenderOnce for MoreMenu {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Layout helpers (a card per setting)
+// Layout helpers (section cards, setting rows)
 // ---------------------------------------------------------------------------------------------
-
-/// Section header above a group (14 px semibold; 32 px above, 12 below).
-pub fn section_title(t: &Theme, text: impl Into<SharedString>, first: bool) -> Div {
-    div()
-        .mt(px(if first { 0. } else { 32. }))
-        .mb(px(12.))
-        .px(px(1.))
-        .text_size(px(FONT))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.foreground)
-        .child(text.into())
-}
 
 /// One shadcn Card: `card` fill, 1 px border, 12 px radius, `shadow-sm` in light.
 pub fn card(t: &Theme) -> Div {
@@ -1004,6 +992,102 @@ pub fn card(t: &Theme) -> Div {
         .border_color(t.border)
         .bg(t.card)
         .when(t.card_shadow, |d| d.shadow_sm())
+}
+
+/// Outer radius of a section card's shell.
+pub const SHELL_RADIUS: f32 = 16.0;
+/// Shell padding around the inner panel (left, right, bottom).
+pub const SHELL_PAD: f32 = 4.0;
+/// Width the shell takes around its inner panel (padding + 1 px border, both sides): subtract
+/// it from a section card's width to get the inner panel's.
+pub const SHELL_INSET: f32 = 2.0 * (SHELL_PAD + 1.0);
+/// Space between two consecutive section cards.
+pub const SECTION_GAP: f32 = 20.0;
+
+/// Section card: a tinted shell (`shell` fill, 1 px border, 16 px radius) holding a header
+/// (title 14 px medium, optional muted description, optional right-aligned `actions`) and,
+/// inset by 4 px, an inner panel (`card` fill, 1 px border, 12 px radius so the curves stay
+/// concentric, `shadow-sm` in light) holding `body`.
+pub fn section_card(
+    t: &Theme,
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    actions: Option<gpui::AnyElement>,
+    body: impl IntoElement,
+) -> Div {
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.))
+        .px(px(12. - SHELL_PAD))
+        .pt(px(10. - SHELL_PAD))
+        .pb(px(10.))
+        .child(
+            fill_rest(div().flex().flex_col().gap(px(2.)))
+                .child(
+                    div()
+                        .text_size(px(FONT))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.foreground)
+                        .child(title.into()),
+                )
+                .when_some(desc, |d, desc| {
+                    d.child(
+                        div()
+                            .text_size(px(DESC))
+                            .line_height(px(18.))
+                            .text_color(t.muted_foreground)
+                            .child(desc),
+                    )
+                }),
+        )
+        .children(actions.map(|a| div().flex_none().flex().items_center().child(a)));
+    div()
+        .flex()
+        .flex_col()
+        .p(px(SHELL_PAD))
+        .rounded(px(SHELL_RADIUS))
+        .border_1()
+        .border_color(t.border)
+        .bg(t.shell)
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(SHELL_RADIUS - SHELL_PAD))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.card)
+                .when(t.card_shadow, |d| d.shadow_sm())
+                .child(body),
+        )
+}
+
+/// A settings section: one [`section_card`] whose inner panel lists `items` as rows divided by
+/// 1 px hairlines. `first`: no space above (otherwise [`SECTION_GAP`]).
+pub fn section(
+    t: &Theme,
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    items: Vec<gpui::AnyElement>,
+    first: bool,
+) -> Div {
+    section_card(t, title, desc, None, rows(t, items)).when(!first, |d| d.mt(px(SECTION_GAP)))
+}
+
+/// Rows stacked in one panel, divided by 1 px hairlines.
+pub fn rows(t: &Theme, items: Vec<gpui::AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .children(items.into_iter().enumerate().map(|(i, row)| {
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(t.border))
+                .child(row)
+        }))
 }
 
 /// A group of settings: every element is its own card, 8 px apart.

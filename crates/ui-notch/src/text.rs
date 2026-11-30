@@ -13,6 +13,12 @@ pub static FR: &[(&str, &str)] = &[
     ("Retrying {when}", "Nouvel essai {when}"),
     ("Settings", "Réglages"),
     ("Move the notch", "Déplacer l'encoche"),
+    ("1 session in progress", "1 session en cours"),
+    ("{n} sessions in progress", "{n} sessions en cours"),
+    ("Sessions", "Sessions"),
+    ("Needs your input", "Attend votre réponse"),
+    ("{n} more session", "{n} autre session"),
+    ("{n} more sessions", "{n} autres sessions"),
     (
         "Next reset: {label} · {when}",
         "Prochaine réinitialisation : {label} · {when}",

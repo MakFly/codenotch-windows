@@ -1310,15 +1310,14 @@ pub fn claude_sign_in(
             drop(_gate);
             on_done(success);
         });
-    if spawned.is_err() {
-        log::error!("claude: could not start the sign-in watcher thread");
-    }
-    Ok(())
+    spawned
+        .map(|_| ())
+        .map_err(|err| Error::io("start Claude sign-in watcher", err))
 }
 
 /// Create `~\.claude-<n>` (smallest n ≥ 2 whose folder does not exist) and its account. The
-/// caller adds it to the config (skip it if its folder is already configured) and calls
-/// `sign_in`; the folder is removed again if that sign-in does not leave a credential.
+/// caller signs in before committing the account. The folder is removed again if that sign-in
+/// does not leave a credential.
 pub fn add_claude_account(env: &Env) -> Result<Account> {
     for n in 2..10_000u32 {
         let dir = env.home_path(&format!(".claude-{n}"));

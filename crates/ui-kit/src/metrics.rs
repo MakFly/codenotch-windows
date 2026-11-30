@@ -57,7 +57,7 @@ pub const CARD_RADIUS: f32 = 16.0;
 pub const CARD_PAD: f32 = 16.0;
 /// Card progress bar: fully rounded, on the `track` grey.
 pub const CARD_BAR_H: f32 = 6.0;
-pub const CARD_MAX_SESSIONS: usize = 5;
+pub const CARD_MAX_SESSIONS: usize = 3;
 pub const TAIL_LEN: f32 = 28.2;
 pub const TAIL_SPAN: f32 = 32.7;
 pub const TAIL_GAP: f32 = 10.5;
@@ -78,15 +78,15 @@ pub const RESET_CARD_SHOW_MS: u64 = 6000;
 
 /// Default settings window size (logical px), shrunk to the work area of smaller screens
 /// ([`SETTINGS_MARGIN`] on every side) and centered.
-pub const SETTINGS_W: f32 = 1120.0;
-pub const SETTINGS_H: f32 = 900.0;
+pub const SETTINGS_W: f32 = 1872.0;
+pub const SETTINGS_H: f32 = 1100.0;
 /// Free space kept around the default settings window inside the work area (logical px).
 pub const SETTINGS_MARGIN: f32 = 24.0;
 /// Minimum size of the (resizable) settings window.
 pub const SETTINGS_MIN_W: f32 = 800.0;
 pub const SETTINGS_MIN_H: f32 = 560.0;
-/// Expanded navigation pane width (shadcn `--sidebar-width`, 16rem).
-pub const SETTINGS_SIDEBAR_W: f32 = 256.0;
+/// Expanded navigation pane width.
+pub const SETTINGS_SIDEBAR_W: f32 = 224.0;
 /// Collapsed navigation rail: icons only (shadcn `--sidebar-width-icon`, 3rem).
 pub const SETTINGS_SIDEBAR_RAIL_W: f32 = 48.0;
 /// Margin between the window edges / the sidebar and the inset content panel (shadcn `m-2`).

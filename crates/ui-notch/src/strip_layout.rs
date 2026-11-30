@@ -141,6 +141,19 @@ pub fn slot_at(slots: &[Slot], x: f32) -> Option<usize> {
     slots.iter().position(|s| x >= s.x && x < s.x + s.w)
 }
 
+/// Hit-test a Windows cursor position against the strip's logical cell layout.
+pub fn slot_at_screen(
+    slots: &[Slot],
+    client: DeviceRect,
+    dpi: f32,
+    (x, y): (i32, i32),
+) -> Option<usize> {
+    if !client.contains(x, y) || !dpi.is_finite() || dpi <= 0.0 {
+        return None;
+    }
+    slot_at(slots, (x - client.x) as f32 / dpi)
+}
+
 /// Figure width at a 1 px font when the text system cannot tell: Segoe UI Semibold advances
 /// with tabular figures (every digit as wide as a 0).
 pub fn estimate_em(text: &str) -> f32 {
@@ -355,6 +368,35 @@ mod tests {
         assert_eq!(slot_at(&slots, needed - 0.01), Some(2));
         assert_eq!(slot_at(&slots, needed), None);
         assert_eq!(slot_at(&slots, f32::NAN), None);
+    }
+
+    #[test]
+    fn screen_hover_picks_the_cell_at_fractional_dpi() {
+        let dpi = 1.25;
+        let client = DeviceRect {
+            x: -910,
+            y: 100,
+            w: 250,
+            h: 50,
+        };
+        let cells = layout(&ems(&["10%", "80%"]), 200.0, 40.0, 1.0, false);
+        let center = |slot: Slot| (client.x + (slot.cx * dpi).round() as i32, 125);
+        assert_eq!(
+            slot_at_screen(&cells, client, dpi, center(cells[0])),
+            Some(0)
+        );
+        assert_eq!(
+            slot_at_screen(&cells, client, dpi, center(cells[1])),
+            Some(1)
+        );
+        assert_eq!(
+            slot_at_screen(&cells, client, dpi, (client.right(), 125)),
+            None
+        );
+        assert_eq!(
+            slot_at_screen(&cells, client, dpi, (client.x, client.bottom())),
+            None
+        );
     }
 
     #[test]

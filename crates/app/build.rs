@@ -1,8 +1,8 @@
 //! Windows resources of `codenotch.exe`: the application icon (resource id 1, which gpui also
 //! loads for its windows) and a VERSIONINFO block from the package version.
 //!
-//! `assets/codenotch.ico` is generated from the tray mark rasteriser by the test
-//! `icon::tests::committed_icon_matches_the_tray_mark` (set `CODENOTCH_WRITE_ICON=1` to rewrite
+//! `assets/codenotch.ico` is generated from the desktop artwork by the test
+//! `icon::tests::committed_icon_matches_the_artwork` (set `CODENOTCH_WRITE_ICON=1` to rewrite
 //! it). A missing resource compiler only produces a warning: the exe is then built without
 //! icon and version information.
 

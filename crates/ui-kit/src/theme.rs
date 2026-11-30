@@ -115,6 +115,9 @@ pub struct Theme {
     pub foreground: Hsla,
     /// Card surface (settings cards, notch hover card, reset card).
     pub card: Hsla,
+    /// Outer shell of a section card (settings sections, stats cards): a tinted surface one
+    /// step off `background` that holds the section header and frames an inner `card` panel.
+    pub shell: Hsla,
     /// Popover surface (menus, dropdown lists, toasts).
     pub popover: Hsla,
     /// Card / popover / divider border.
@@ -141,8 +144,10 @@ pub struct Theme {
     /// Navigation pane.
     pub sidebar: Hsla,
     pub sidebar_border: Hsla,
-    /// Hovered / active navigation item.
+    /// Hovered navigation item.
     pub sidebar_accent: Hsla,
+    /// Warm brand accent marking the current navigation item.
+    pub sidebar_active_icon: Hsla,
     // --- status (Tailwind 600 on light, 400 on dark) ---
     pub success: Hsla,
     pub warning: Hsla,
@@ -156,6 +161,8 @@ pub struct Theme {
     pub chart_others: Hsla,
     /// A single series not tied to a provider (sessions of every provider): neutral.
     pub chart_neutral: Hsla,
+    // --- statistics summary: ×N text of a plan that pays off (gauge fill: `success`) ---
+    pub analytics_plan_positive: Hsla,
     // --- activity heatmap (GitHub contribution levels 0..=4) ---
     pub heat_0: Hsla,
     pub heat_1: Hsla,
@@ -185,6 +192,8 @@ impl Theme {
             background: c(0x0a0a0a),
             foreground: c(0xfafafa),
             card: c(0x171717),
+            // Between the page (#0a0a0a) and the inner panel (`card`, #171717).
+            shell: c(0x111111),
             popover: c(0x171717),
             border: ca(0xffffff1a),
             input: ca(0xffffff26),
@@ -200,6 +209,7 @@ impl Theme {
             sidebar: c(0x171717),
             sidebar_border: ca(0xffffff1a),
             sidebar_accent: c(0x262626),
+            sidebar_active_icon: c(0xff9b7d),
             success: c(0x4ade80),
             warning: c(0xfbbf24),
             critical: c(0xf87171),
@@ -207,6 +217,7 @@ impl Theme {
             card_shadow: false,
             chart_others: c(0x737373),
             chart_neutral: c(0xd4d4d4),
+            analytics_plan_positive: c(0x4ade80),
             // Level 0 a step above the card (#171717) so empty days still read as cells.
             heat_0: c(0x232323),
             heat_1: c(0x155d34),
@@ -235,6 +246,8 @@ impl Theme {
             background: c(0xffffff),
             foreground: c(0x0a0a0a),
             card: c(0xffffff),
+            // `muted`: a light grey under the white inner panel.
+            shell: c(0xf5f5f5),
             popover: c(0xffffff),
             border: c(0xe5e5e5),
             input: c(0xe5e5e5),
@@ -250,6 +263,7 @@ impl Theme {
             sidebar: c(0xfafafa),
             sidebar_border: c(0xe5e5e5),
             sidebar_accent: c(0xf5f5f5),
+            sidebar_active_icon: c(0xa43b23),
             success: c(0x16a34a),
             warning: c(0xd97706),
             critical: c(0xdc2626),
@@ -257,6 +271,7 @@ impl Theme {
             card_shadow: true,
             chart_others: c(0xa3a3a3),
             chart_neutral: c(0x404040),
+            analytics_plan_positive: c(0x166534),
             heat_0: c(0xebedf0),
             heat_1: c(0x9be9a8),
             heat_2: c(0x40c463),

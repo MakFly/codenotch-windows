@@ -25,6 +25,7 @@ const CODEX_TOOL_MS: i64 = 10 * 60_000;
 const CODEX_THINK_MS: i64 = 120_000;
 const CODEX_MSG_MS: i64 = 4_000;
 const ROLLOUT_LOCATE_EVERY_MS: i64 = 30_000;
+const CODEX_PROMPT_CHARS: usize = 1600;
 pub const OPENCODE_ACTIVE_MS: i64 = 120_000;
 pub const ANTIGRAVITY_ACTIVE_MS: i64 = 45_000;
 
@@ -122,6 +123,7 @@ struct CodexTurn {
     last_ms: i64,
     waiting: bool,
     name: String,
+    prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +214,37 @@ pub fn codex_step_busy(step: CodexStep, at: i64, now: i64) -> bool {
     }
 }
 
+fn prompt_excerpt(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| crate::sessions::truncate(text, CODEX_PROMPT_CHARS))
+}
+
+/// User text recorded in a rollout. Ignore attachments and tool/assistant messages.
+fn codex_rollout_prompt(tail: &str) -> Option<String> {
+    tail.lines().rev().find_map(|line| {
+        let event = serde_json::from_str::<Value>(line).ok()?;
+        let payload = event.get("payload")?;
+        match (event.get("type")?.as_str()?, payload.get("type")?.as_str()?) {
+            ("event_msg", "user_message") => prompt_excerpt(payload.get("message")?.as_str()?),
+            ("response_item", "message") if payload.get("role")?.as_str()? == "user" => {
+                let text = payload
+                    .get("content")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| {
+                        (part.get("type")?.as_str()? == "input_text")
+                            .then(|| part.get("text")?.as_str())
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                prompt_excerpt(&text)
+            }
+            _ => None,
+        }
+    })
+}
+
 /// Newest `rollout-*.jsonl` in the three most recent day folders of `<codex>\sessions`.
 fn newest_rollout(codex_home: &Path) -> Option<PathBuf> {
     fn dirs_desc(p: &Path) -> Vec<PathBuf> {
@@ -257,6 +290,7 @@ struct RolloutCache {
     located_at: Option<i64>,
     sig: Option<(i64, u64)>,
     step: Option<(CodexStep, i64)>,
+    prompt: Option<String>,
 }
 
 /// Polls every non-Claude provider that has an enabled account.
@@ -348,6 +382,7 @@ impl OtherPoller {
                     }
                     .into(),
                 ),
+                prompt: t.prompt,
             })
             .collect();
         if !live.is_empty() {
@@ -365,6 +400,7 @@ impl OtherPoller {
                 r.path = found;
                 r.sig = None;
                 r.step = None;
+                r.prompt = None;
             }
         }
         let Some(path) = r.path.clone() else {
@@ -373,9 +409,14 @@ impl OtherPoller {
         let sig = mtime_ms(&path);
         if sig != r.sig {
             r.sig = sig;
-            r.step = crate::transcript::read_tail(&path)
-                .and_then(|t| codex_last_step(&t))
+            let tail = crate::transcript::read_tail(&path);
+            r.step = tail
+                .as_deref()
+                .and_then(codex_last_step)
                 .map(|(s, ts)| (s, ts.max(sig.map(|s| s.0).unwrap_or(0))));
+            if let Some(prompt) = tail.as_deref().and_then(codex_rollout_prompt) {
+                r.prompt = Some(prompt);
+            }
         }
         match r.step {
             Some((step, at)) if codex_step_busy(step, at, now) => vec![SessionInfo {
@@ -387,6 +428,7 @@ impl OtherPoller {
                 state: ActivityState::Working,
                 since: at.div_euclid(1000),
                 detail: Some("Working".into()),
+                prompt: r.prompt.clone(),
                 ..SessionInfo::default()
             }],
             _ => Vec::new(),
@@ -411,6 +453,7 @@ impl OtherPoller {
                 since: r.updated_ms.div_euclid(1000),
                 cost: r.cost,
                 detail: Some("Working".into()),
+                prompt: None,
             })
             .collect()
     }
@@ -489,7 +532,7 @@ fn query_codex_turns(conn: &Connection, names_path: &Path) -> Option<Vec<CodexTu
             )
             .unwrap_or((None, None));
         let lt = item_type.unwrap_or_default().to_ascii_lowercase();
-        let name = names
+        let (title, first, nick) = names
             .as_ref()
             .and_then(|c| {
                 c.query_row(
@@ -499,19 +542,15 @@ fn query_codex_turns(conn: &Connection, names_path: &Path) -> Option<Vec<CodexTu
                 )
                 .ok()
             })
-            .map(|(title, first, nick)| {
-                if !title.trim().is_empty() {
-                    title
-                } else if !first.trim().is_empty() {
-                    first.chars().take(40).collect()
-                } else if !nick.trim().is_empty() {
-                    format!("Agent {nick}")
-                } else {
-                    String::new()
-                }
-            })
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Codex".into());
+            .unwrap_or_default();
+        let prompt = prompt_excerpt(&first);
+        let name = if !title.trim().is_empty() {
+            title
+        } else if !nick.trim().is_empty() {
+            format!("Agent {nick}")
+        } else {
+            prompt.clone().unwrap_or_else(|| "Codex".into())
+        };
         out.push(CodexTurn {
             thread_id,
             started_ms,
@@ -520,6 +559,7 @@ fn query_codex_turns(conn: &Connection, names_path: &Path) -> Option<Vec<CodexTu
                 || lt.contains("permission")
                 || lt.contains("request_user"),
             name,
+            prompt,
         });
     }
     Some(out)
@@ -723,7 +763,7 @@ mod tests {
         let n = Connection::open(home.join("state_5.sqlite")).unwrap();
         n.execute_batch(
             "CREATE TABLE threads(id TEXT, title TEXT, first_user_message TEXT, agent_nickname TEXT);
-             INSERT INTO threads VALUES ('t1', 'Refactor parser', NULL, NULL);",
+             INSERT INTO threads VALUES ('t1', 'Refactor parser', 'Keep the test cases', NULL);",
         )
         .unwrap();
         let mut p = OtherPoller::new(env);
@@ -733,6 +773,15 @@ mod tests {
         let a = &acts[0];
         assert_eq!(a.provider, ProviderKind::Codex);
         assert_eq!(a.state, ActivityState::Waiting);
+        assert_eq!(
+            a.sessions
+                .iter()
+                .find(|s| s.id == "t1")
+                .unwrap()
+                .prompt
+                .as_deref(),
+            Some("Keep the test cases")
+        );
         let mut ids: Vec<_> = a
             .sessions
             .iter()
@@ -746,6 +795,18 @@ mod tests {
                 ("t2", ActivityState::Waiting, "Codex")
             ]
         );
+    }
+
+    #[test]
+    fn codex_rollout_prompt_uses_only_the_latest_user_text() {
+        let tail = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"ignored"},{"type":"input_text","text":"Latest prompt"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Assistant reply"}]}}"#,
+        );
+        assert_eq!(codex_rollout_prompt(tail).as_deref(), Some("Latest prompt"));
     }
 
     #[test]

@@ -43,6 +43,40 @@ pub fn is_configured(config: &Config, candidate: &Account, env: &Env) -> bool {
     })
 }
 
+/// Native providers can identify the same sign-in in different local profile folders.
+pub fn email_is_configured(
+    config: &Config,
+    candidate: &Account,
+    env: &Env,
+    registry: &[Box<dyn Provider>],
+) -> bool {
+    if candidate.uses_custom_endpoint() {
+        return false;
+    }
+    let Some(provider) = crate::provider_for(registry, candidate) else {
+        return false;
+    };
+    let Some(email) = provider.local_identity(candidate, env).identity else {
+        return false;
+    };
+    let email = email.trim();
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || domain.is_empty() {
+        return false;
+    }
+
+    config.accounts.iter().any(|account| {
+        account.provider == candidate.provider
+            && !account.uses_custom_endpoint()
+            && provider
+                .local_identity(account, env)
+                .identity
+                .is_some_and(|other| other.trim().eq_ignore_ascii_case(email))
+    })
+}
+
 /// Did the user remove `candidate` (a `removedAccounts` marker with the same provider and
 /// profile folder, an empty folder meaning the provider's default one)?
 pub fn is_removed(config: &Config, candidate: &Account, env: &Env) -> bool {
@@ -68,10 +102,18 @@ pub fn marker_matches(marker: &RemovedAccount, candidate: &Account, env: &Env) -
 
 /// Append the accounts of `found` that are not configured yet (enabled, at the end of the
 /// order). Returns the accounts added.
-pub fn merge(config: &mut Config, found: Vec<Account>, env: &Env) -> Vec<Account> {
+pub fn merge(
+    config: &mut Config,
+    found: Vec<Account>,
+    env: &Env,
+    registry: &[Box<dyn Provider>],
+) -> Vec<Account> {
     let mut added = Vec::new();
     for mut account in found {
-        if is_configured(config, &account, env) || is_removed(config, &account, env) {
+        if is_configured(config, &account, env)
+            || is_removed(config, &account, env)
+            || email_is_configured(config, &account, env, registry)
+        {
             continue;
         }
         account.enabled = true;
@@ -115,6 +157,7 @@ mod tests {
                 second.clone(),
             ],
             &env,
+            &[],
         );
         assert_eq!(
             added.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
@@ -131,6 +174,7 @@ mod tests {
             &mut config,
             vec![Account::new(ProviderKind::Claude, "Claude"), second, codex],
             &env,
+            &[],
         );
         assert!(again.is_empty());
         assert_eq!(config.accounts.len(), 4);
@@ -155,6 +199,7 @@ mod tests {
             &mut config,
             vec![Account::new(ProviderKind::Claude, "Claude"), second],
             &env,
+            &[],
         );
         assert_eq!(
             added.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
@@ -166,6 +211,7 @@ mod tests {
             &mut config,
             vec![Account::new(ProviderKind::Claude, "Claude")],
             &env,
+            &[],
         );
         assert_eq!(added.len(), 1);
     }
@@ -180,7 +226,7 @@ mod tests {
         let mut b = a.clone();
         b.profile_path = "C:/two".into();
         config.accounts.push(a);
-        let added = merge(&mut config, vec![b], &env);
+        let added = merge(&mut config, vec![b], &env, &[]);
         assert_eq!(added.len(), 1);
         assert_ne!(config.accounts[0].id, config.accounts[1].id);
     }

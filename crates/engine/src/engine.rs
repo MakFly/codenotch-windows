@@ -66,10 +66,10 @@ pub(crate) enum Msg {
         install: bool,
         result: Result<(), String>,
     },
-    SignInFailed {
-        account_id: String,
-        remove: bool,
-        message: String,
+    SignInFailed(String),
+    ClaudeAddFinished {
+        account: Box<Account>,
+        result: Result<(), String>,
     },
     SetToast(Option<Arc<dyn ToastSink>>),
     /// A Teams worker result for the pairing generation it was made for.
@@ -127,6 +127,8 @@ pub(crate) struct Engine {
     toast: Option<Arc<dyn ToastSink>>,
     prune_next: Instant,
     discovering: bool,
+    /// Profile keys reserved by explicit Claude adds until sign-in completes.
+    pending_claude: HashSet<String>,
     no_provider: HashSet<String>,
     /// Teams sync: decisions and the link to its worker (see `teams`).
     teams: teams::Teams,
@@ -257,6 +259,7 @@ impl Engine {
             analytics_rerun: false,
             analytics_shared,
             discovering: false,
+            pending_claude: HashSet::new(),
             no_provider: HashSet::new(),
             teams: teams::Teams::new(now),
         };
@@ -321,9 +324,16 @@ impl Engine {
                 ticket,
                 reading,
             } => self.on_fetched(&account_id, ticket, *reading),
-            Msg::Discovered(found) => {
+            Msg::Discovered(mut found) => {
                 self.discovering = false;
-                let added = discovery::merge(&mut self.snap.config, found, &self.opts.env);
+                found.retain(|account| {
+                    account.provider != ProviderKind::Claude
+                        || !self
+                            .pending_claude
+                            .contains(&discovery::profile_key(account, &self.opts.env))
+                });
+                let added =
+                    discovery::merge(&mut self.snap.config, found, &self.opts.env, &self.registry);
                 if !added.is_empty() {
                     log::info!("discovery: {} new account(s)", added.len());
                     self.save_config();
@@ -365,18 +375,8 @@ impl Engine {
                 }
             }
             Msg::Hooks { install, result } => self.on_hooks(install, result),
-            Msg::SignInFailed {
-                account_id,
-                remove,
-                message,
-            } => {
-                if remove {
-                    self.snap.config.accounts.retain(|a| a.id != account_id);
-                    self.save_config();
-                    self.config_changed();
-                }
-                self.notice(&message);
-            }
+            Msg::SignInFailed(message) => self.notice(&message),
+            Msg::ClaudeAddFinished { account, result } => self.finish_claude_add(*account, result),
             Msg::SetToast(sink) => {
                 self.toast = sink.clone();
                 self.notifier.set_toast(sink);
@@ -944,7 +944,7 @@ impl Engine {
                 self.spawn_open(move |system| system.open_path(&root));
             }
             Command::SignIn(id) => match self.snap.config.account(&id).cloned() {
-                Some(account) => self.spawn_sign_in(account, false),
+                Some(account) => self.spawn_sign_in(account),
                 None => self.notice("Unknown account."),
             },
             Command::AddClaudeAccount => self.add_claude_account(),
@@ -1066,26 +1066,76 @@ impl Engine {
                         == discovery::profile_key(&account, &self.opts.env)
             })
             .cloned();
-        let (target, added) = match existing {
-            Some(a) => (a, false),
-            None => {
-                // Added on purpose: a "removed" marker for this profile no longer applies.
-                let env = &self.opts.env;
-                self.snap
-                    .config
-                    .settings
-                    .removed_accounts
-                    .retain(|m| !discovery::marker_matches(m, &account, env));
-                self.snap.config.accounts.push(account.clone());
-                self.save_config();
-                self.config_changed();
-                (account, true)
-            }
-        };
-        self.spawn_sign_in(target, added);
+        if let Some(existing) = existing {
+            self.spawn_sign_in(existing);
+            return;
+        }
+
+        let key = discovery::profile_key(&account, &self.opts.env);
+        self.pending_claude.insert(key.clone());
+        let env = self.opts.env.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("codenotch-add-claude".into())
+            .spawn(move || {
+                let completed = Box::new(account.clone());
+                let on_done_tx = tx.clone();
+                if let Err(err) = codenotch_providers::claude_sign_in(
+                    &account,
+                    &env,
+                    Box::new(move |ok| {
+                        let result = if ok {
+                            Ok(())
+                        } else {
+                            Err("Sign-in cancelled, failed or timed out. Try again.".into())
+                        };
+                        let _ = on_done_tx.send(Msg::ClaudeAddFinished {
+                            account: completed,
+                            result,
+                        });
+                    }),
+                ) {
+                    let _ = tx.send(Msg::ClaudeAddFinished {
+                        account: Box::new(account),
+                        result: Err(err.to_string()),
+                    });
+                }
+            });
+        if let Err(err) = spawned {
+            self.pending_claude.remove(&key);
+            log::error!("cannot start the sign-in thread: {err}");
+        }
     }
 
-    fn spawn_sign_in(&self, account: Account, remove_on_failure: bool) {
+    fn finish_claude_add(&mut self, mut account: Account, result: Result<(), String>) {
+        let env = &self.opts.env;
+        self.pending_claude
+            .remove(&discovery::profile_key(&account, env));
+        if let Err(message) = result {
+            self.notice(&message);
+            return;
+        }
+        if discovery::is_configured(&self.snap.config, &account, env) {
+            return;
+        }
+        if discovery::email_is_configured(&self.snap.config, &account, env, &self.registry) {
+            self.notice("An account with this email is already configured for this provider.");
+            return;
+        }
+        self.snap
+            .config
+            .settings
+            .removed_accounts
+            .retain(|m| !discovery::marker_matches(m, &account, env));
+        while self.snap.config.account(&account.id).is_some() {
+            account.id.push('x');
+        }
+        self.snap.config.accounts.push(account);
+        self.save_config();
+        self.config_changed();
+    }
+
+    fn spawn_sign_in(&self, account: Account) {
         let env = self.opts.env.clone();
         let registry = self.registry.clone();
         let tx = self.tx.clone();
@@ -1115,11 +1165,7 @@ impl Engine {
                     }
                 };
                 if let Err(err) = result {
-                    let _ = tx.send(Msg::SignInFailed {
-                        account_id: id,
-                        remove: remove_on_failure,
-                        message: err.to_string(),
-                    });
+                    let _ = tx.send(Msg::SignInFailed(err.to_string()));
                 }
             });
         if let Err(err) = spawned {
@@ -1557,6 +1603,50 @@ mod gate_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn claude_add_waits_for_identity_and_refuses_an_existing_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, _, events) = engine(dir.path());
+        e.registry = Arc::new(crate::registry());
+        let make_profile = |folder: &str, email: &str| {
+            let profile = dir.path().join(folder);
+            std::fs::create_dir(&profile).unwrap();
+            std::fs::write(
+                profile.join(".claude.json"),
+                serde_json::json!({"oauthAccount": {"emailAddress": email}}).to_string(),
+            )
+            .unwrap();
+            let mut account = Account::new(ProviderKind::Claude, folder);
+            account.profile_path = profile.to_string_lossy().into_owned();
+            account
+        };
+        let original = make_profile("original", "owner@example.test");
+        let duplicate = make_profile("duplicate", " OWNER@example.test ");
+        let distinct = make_profile("distinct", "other@example.test");
+        e.snap.config.accounts.push(original.clone());
+
+        let pending_key = discovery::profile_key(&distinct, &e.opts.env);
+        e.pending_claude.insert(pending_key.clone());
+        e.handle(Msg::Discovered(vec![duplicate.clone(), distinct.clone()]));
+        assert_eq!(e.snap.config.accounts, [original.clone()]);
+
+        e.handle(Msg::ClaudeAddFinished {
+            account: Box::new(duplicate),
+            result: Ok(()),
+        });
+        assert_eq!(e.snap.config.accounts, [original.clone()]);
+        assert!(notices(&events)
+            .iter()
+            .any(|notice| notice.contains("already configured")));
+
+        e.handle(Msg::ClaudeAddFinished {
+            account: Box::new(distinct.clone()),
+            result: Ok(()),
+        });
+        assert!(!e.pending_claude.contains(&pending_key));
+        assert_eq!(e.snap.config.accounts, [original, distinct]);
     }
 
     #[test]

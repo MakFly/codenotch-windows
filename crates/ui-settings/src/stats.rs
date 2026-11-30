@@ -18,8 +18,9 @@ pub const CHART_SERIES: usize = 5;
 pub const HEAT_COLS: usize = 53;
 /// Smallest heat cell: fewer weeks are shown rather than smaller cells.
 pub const HEAT_MIN_CELL: f32 = 10.0;
-/// Smallest primary KPI card width (see [`kpi_columns`]).
-pub const KPI_MIN_W: f32 = 256.0;
+/// Content width from which the summary's figure rows sit in 2 columns (1 below, see
+/// [`figure_columns`]).
+pub const FIGURES_2_COLS_W: f32 = 640.0;
 
 // ---------------------------------------------------------------------------------------------
 // Filter
@@ -422,7 +423,8 @@ pub fn kpis(d: &AnalyticsDetail, f: &UsageFilter) -> Kpis {
     }
 }
 
-/// The "×N" plan value of the KPI grid.
+/// Paid vs used over the period, for the providers that have a plan price: the summary's
+/// "×N".
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanRatio {
     /// API-equivalent cost / plan price over the period.
@@ -431,6 +433,10 @@ pub struct PlanRatio {
     pub lower_bound: bool,
     /// Some plan price is a built-in list price (an estimate).
     pub list_price: bool,
+    /// Plan price over the period in EUR ("Paid"; "Used" in EUR = `ratio × plan_eur`).
+    pub plan_eur: f64,
+    /// API-equivalent cost of the same providers in USD (public API prices).
+    pub api_usd: f64,
 }
 
 /// API-equivalent / plan price for the filter: every provider with a plan price when nothing
@@ -457,6 +463,8 @@ pub fn plan_ratio(comparisons: &[Comparison], ui: &StatsUi) -> Option<PlanRatio>
         ratio: api / plan,
         lower_bound,
         list_price,
+        plan_eur: plan,
+        api_usd: lines.iter().map(|c| c.api_usd).sum(),
     })
 }
 
@@ -722,22 +730,13 @@ pub fn month_labels(cells: &[HeatCell], min_cols: usize) -> Vec<(usize, u32)> {
 // Layout
 // ---------------------------------------------------------------------------------------------
 
-/// Columns of the primary KPI cards for a content width (shadcn `SectionCards`: 4 across on a
-/// wide page, 2 × 2 on a medium one, stacked on a narrow one): each card keeps at least
-/// [`KPI_MIN_W`] px.
-pub fn kpi_columns(content_w: f32, gap: f32) -> usize {
-    [4usize, 2]
-        .into_iter()
-        .find(|&n| content_w + gap >= n as f32 * (KPI_MIN_W + gap))
-        .unwrap_or(1)
-}
-
-/// Columns of the secondary figures card: 3 (two rows of three), 2 on a narrow page (one-line\n/// sub-lines stay whole).
-pub fn habit_columns(content_w: f32) -> usize {
-    if content_w >= 780.0 {
-        3
-    } else {
+/// Columns of the summary's figure rows for a content width: 2 (three rows of two), 1 on a
+/// narrow page.
+pub fn figure_columns(content_w: f32) -> usize {
+    if content_w >= FIGURES_2_COLS_W {
         2
+    } else {
+        1
     }
 }
 
@@ -1117,19 +1116,24 @@ mod tests {
             c(ProviderKind::Codex, 10.0, Some(20.0), 5, true),
             c(ProviderKind::Glm, 99.0, None, 0, false),
         ];
-        let r = |ratio: f64, lower_bound: bool, list_price: bool| {
+        let r = |ratio: f64, lower_bound: bool, list_price: bool, plan_eur: f64, api_usd: f64| {
             Some(PlanRatio {
                 ratio,
                 lower_bound,
                 list_price,
+                plan_eur,
+                api_usd,
             })
         };
         let mut ui = StatsUi::default();
-        assert_eq!(plan_ratio(&lines, &ui), r(70.0 / 40.0, true, true));
+        assert_eq!(
+            plan_ratio(&lines, &ui),
+            r(70.0 / 40.0, true, true, 40.0, 70.0)
+        );
         ui.provider = Some(ProviderKind::Claude);
-        assert_eq!(plan_ratio(&lines, &ui), r(3.0, false, false));
+        assert_eq!(plan_ratio(&lines, &ui), r(3.0, false, false, 20.0, 60.0));
         ui.provider = Some(ProviderKind::Codex);
-        assert_eq!(plan_ratio(&lines, &ui), r(0.5, true, true));
+        assert_eq!(plan_ratio(&lines, &ui), r(0.5, true, true, 20.0, 10.0));
         ui.provider = Some(ProviderKind::Glm);
         assert_eq!(plan_ratio(&lines, &ui), None);
         ui.provider = Some(ProviderKind::Claude);
@@ -1298,15 +1302,9 @@ mod tests {
         assert_eq!(Trend::of(-0.2), Trend::Down);
         assert_eq!(Trend::of(0.004), Trend::Flat);
         assert_eq!(Trend::Flat.arrow(), None);
-        // 4 across from 4 × 256 + 3 gaps, then 2 × 2, then stacked.
-        assert_eq!(kpi_columns(1120.0, 16.0), 4);
-        assert_eq!(kpi_columns(1072.0, 16.0), 4);
-        assert_eq!(kpi_columns(1071.0, 16.0), 2);
-        assert_eq!(kpi_columns(806.0, 16.0), 2);
-        assert_eq!(kpi_columns(528.0, 16.0), 2);
-        assert_eq!(kpi_columns(527.0, 16.0), 1);
-        assert_eq!(habit_columns(806.0), 3);
-        assert_eq!(habit_columns(762.0), 2);
+        assert_eq!(figure_columns(1120.0), 2);
+        assert_eq!(figure_columns(640.0), 2);
+        assert_eq!(figure_columns(639.0), 1);
         assert_eq!(heat_weeks(536.0), 41);
         assert_eq!(heat_weeks(5000.0), HEAT_COLS);
         assert_eq!(heat_weeks(10.0), 4);

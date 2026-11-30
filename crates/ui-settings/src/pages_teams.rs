@@ -7,8 +7,8 @@ use crate::logic::{self, Edit};
 use crate::pages::{s, tone_color};
 use crate::view::{Field, SettingsView, TeamsConfirm};
 use crate::widgets::{
-    caption, card, eid, group, item, note, section_title, Btn, BtnKind, ComboBox, CAPTION, DESC,
-    FONT,
+    eid, item, note, section, section_card, Btn, BtnKind, ComboBox, CAPTION, DESC, FONT,
+    SECTION_GAP,
 };
 use codenotch_core::format;
 use codenotch_core::model::{TeamsState, TeamsVisibility};
@@ -68,7 +68,9 @@ impl SettingsView {
             t(lang, "Sign-in e-mail and provider tokens").to_string(),
             t(lang, "Accounts you do not share, and every other tool").to_string(),
         ];
-        card(t_)
+        div()
+            .flex()
+            .flex_col()
             .child(privacy_list(
                 t_,
                 t(lang, "What leaves this PC").to_string(),
@@ -190,11 +192,13 @@ impl SettingsView {
             );
         }
 
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .child(section_title(t_, t(lang, "Team sync").to_string(), true))
-            .child(group(t_, sync));
+        let mut page = div().flex().flex_col().child(section(
+            t_,
+            t(lang, "Team sync").to_string(),
+            None,
+            sync,
+            true,
+        ));
 
         // Joining: invite → preview (team, visibility, server) → consent.
         if st.teams_sync_enabled && !paired {
@@ -245,33 +249,44 @@ impl SettingsView {
                     .into_any_element(),
                 );
             }
-            page = page
-                .child(section_title(t_, t(lang, "Join a team").to_string(), false))
-                .child(group(t_, join));
+            page = page.child(section(
+                t_,
+                t(lang, "Join a team").to_string(),
+                None,
+                join,
+                false,
+            ));
         }
 
-        page = page
-            .child(section_title(t_, t(lang, "Privacy").to_string(), false))
-            .child(self.teams_privacy(t_, lang));
+        page = page.child(
+            section_card(
+                t_,
+                t(lang, "Privacy").to_string(),
+                None,
+                None,
+                self.teams_privacy(t_, lang),
+            )
+            .mt(px(SECTION_GAP)),
+        );
 
         if st.teams_sync_enabled {
-            page = page
-                .child(section_title(
-                    t_,
-                    t(lang, "Shared accounts").to_string(),
-                    false,
-                ))
-                .child(self.teams_accounts(snap, t_, lang, paired, window, cx))
-                .child(caption(
-                    t_,
-                    t(lang, "Only Claude and Codex accounts can be shared").to_string(),
-                ));
+            page = page.child(section(
+                t_,
+                t(lang, "Shared accounts").to_string(),
+                Some(s(t(lang, "Only Claude and Codex accounts can be shared"))),
+                self.teams_accounts(snap, t_, lang, paired, window, cx),
+                false,
+            ));
         }
 
         if paired {
-            page = page
-                .child(section_title(t_, t(lang, "This device").to_string(), false))
-                .child(group(t_, self.teams_device(t_, lang, busy, cx)));
+            page = page.child(section(
+                t_,
+                t(lang, "This device").to_string(),
+                None,
+                self.teams_device(t_, lang, busy, cx),
+                false,
+            ));
         }
         page
     }
@@ -285,7 +300,7 @@ impl SettingsView {
         paired: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Vec<AnyElement> {
         let accounts: Vec<(codenotch_core::Account, bool)> = logic::teams_accounts(&self.edited)
             .into_iter()
             .map(|(a, on)| (a.clone(), on))
@@ -324,7 +339,7 @@ impl SettingsView {
             }
             rows.push(self.teams_payer_row(&account.id, t_, lang, window, cx));
         }
-        group(t_, rows)
+        rows
     }
 
     /// "Who pays for this plan?" (+ the monthly price when the member pays) and Declare.

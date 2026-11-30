@@ -156,6 +156,7 @@ fn main() {
     let launch = gui::Launch {
         updated_from,
         args: relaunch_args(&args),
+        hot_reload: cfg!(debug_assertions) && args.iter().skip(1).any(|arg| arg == "--hot-reload"),
     };
 
     let paths = Paths::resolve();

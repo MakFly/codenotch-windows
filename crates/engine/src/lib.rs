@@ -392,6 +392,7 @@ pub fn fetch_once_within(
         &mut config,
         discovery::discover_all(&registry, &opts.env),
         &opts.env,
+        &registry,
     );
     let state = PersistedState::load(&opts.paths.state());
     let restored = state.restored_readings();
