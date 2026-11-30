@@ -75,6 +75,20 @@ pub fn is_in_use(cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
+/// Show a notice in the settings window if it is open.
+pub fn show_notice(text: &str, cx: &mut App) -> bool {
+    let view = cx
+        .default_global::<SettingsWindow>()
+        .open
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade());
+    let Some(view) = view else {
+        return false;
+    };
+    view.update(cx, |view, cx| view.notice(text, cx));
+    true
+}
+
 /// Pages of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {

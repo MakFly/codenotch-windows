@@ -562,7 +562,7 @@ All settings live under `settings` in `config.gpui.json`. Keys are camelCase.
 | `telegramChatId` | Telegram chat id (the bot token is not stored here). | `""` |
 | `discordEnabled` | Send alerts to Discord. | `false` |
 | `launchAtStartup` | Open CodeNotch at login. | `false` |
-| `trayShowsUsage` | Add the highest usage percentage as a badge on the notification-area icon. | `true` |
+| `trayShowsUsage` | Show the highest usage as a bar on the notification-area icon. The tooltip lists exact percentages. | `true` |
 | `hotkey` | Global shortcut, for example `"Ctrl+Alt+N"`. `null` = none. | `null` |
 | `historyHours` | Hours of history kept in `history.jsonl`. | `24` |
 | `analyticsDays` | Analytics period in days. | `7` |
@@ -809,6 +809,15 @@ make ci          # fmt-check + clippy -D warnings + tests: run before every push
 with `cargo build --workspace` or `cargo build --release -p codenotch -p codenotch-hook`.
 `codenotch-hook.exe` must sit next to `codenotch.exe`.
 
+Use `make check` while editing Rust and build when you need to run the app. The dev profile
+keeps source locations in workspace backtraces and omits dependency debug symbols. Incremental
+compilation is disabled so repeated edits do not accumulate incremental build state.
+To reclaim existing debug and test artifacts after changing profiles, stop any local builds
+or hot reload sessions, inspect `cargo clean --profile dev --dry-run`, then run `make clean-dev`.
+Use `cargo build -j 2` or `CARGO_BUILD_JOBS=2` in your environment if compiler processes use
+too much RAM. Lowering the job count limits concurrent compilation.
+For new GPUI projects, see the [Rust + GPUI Windows starter](https://github.com/MakFly/rust-gpui-windows-starter).
+
 Hot reload keeps the current app running during compilation and after a failed build.
 Each session runs copies of both executables with a temporary data folder that persists across
 reloads. Ctrl+C closes that instance and removes the session directory. If Windows Make asks
@@ -845,6 +854,7 @@ to terminate the batch job, confirm the prompt. To run hot reload directly, use
 | `make stop` | Kill every running `codenotch.exe` (a running exe makes the next build fail to link). |
 | `make logs` | Show the end of the log (`TAIL=50`, `FOLLOW=1` to keep following). |
 | `make data-dir` | Print the data folder path. |
+| `make clean-dev` | Remove debug and test build artifacts while keeping release builds and `dist\`. |
 | `make clean` | `cargo clean` and remove `dist\`. |
 | `make size` / `make loc` | Size of the release executables / lines of Rust per crate. |
 

@@ -209,7 +209,7 @@ endef
         demo run dev hot run-release settings once once-safe doctor version \
         test test-crate lint fmt fmt-check ci \
         dist update-manifest install uninstall \
-        stop logs data-dir clean size loc
+        stop logs data-dir clean-dev clean size loc
 
 ##@ Build
 build: ## Debug build of the whole workspace (app + hook in target\debug)
@@ -305,6 +305,9 @@ logs: ## Show the end of the app log (TAIL=50 lines, FOLLOW=1 to keep following)
 
 data-dir: ## Print the data folder path (CODENOTCH_DATA_DIR or %APPDATA%\dev.kev.smashtoken)
 	@echo $(DATA_DIR)
+
+clean-dev: ## Remove debug and test build artifacts (keeps release builds and dist)
+	$(CARGO) clean --profile dev $(if $(CARGO_TARGET_DIR),--target-dir "$(TARGET_DIR)")
 
 clean: ## cargo clean + remove dist\ (the next build starts from scratch)
 	$(CARGO) clean

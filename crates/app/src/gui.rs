@@ -509,10 +509,19 @@ pub fn run(
                 }
             }
 
-            // One-shot events for the app shell (the notch and the settings window subscribe to
-            // `Notice` / `ResetDetected` themselves).
+            // One-shot events for the app shell. The notch handles `ResetDetected` separately.
             cx.subscribe(&model, |model, event: &Event, cx| match event {
                 Event::OpenSettings => codenotch_ui_settings::open(model, cx),
+                Event::Notice(text) => {
+                    if codenotch_ui_settings::is_in_use(cx)
+                        && codenotch_ui_settings::show_notice(text, cx)
+                    {
+                        return;
+                    }
+                    if !codenotch_ui_notch::show_notice(text, cx) {
+                        codenotch_ui_settings::show_notice(text, cx);
+                    }
+                }
                 Event::Quit => {
                     let restarting = matches!(
                         model.read(cx).snapshot.update,

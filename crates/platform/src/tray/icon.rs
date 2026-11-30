@@ -1,5 +1,4 @@
-//! Optional usage badge composed over the application artwork (straight RGBA, top-down rows).
-//! The dark badge keeps its coloured digits readable on light and dark taskbars.
+//! Optional usage bar drawn along the bottom of the application artwork (straight RGBA).
 
 use codenotch_core::format::{grade, Grade};
 use codenotch_core::Snapshot;
@@ -10,7 +9,7 @@ pub const SIZES: [u32; 4] = [16, 20, 24, 32];
 /// What the icon shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IconSpec {
-    /// Percentage drawn as digits (0–100); `None` = the plain mark.
+    /// Percentage shown by the bar (0–100). `None` shows the plain mark.
     pub figure: Option<u8>,
     pub grade: Grade,
 }
@@ -32,7 +31,7 @@ pub fn icon_spec(snapshot: &Snapshot) -> IconSpec {
         return IconSpec::MARK;
     };
     let p = p.clamp(0.0, 100.0);
-    // Never show 100 before the limit is really reached.
+    // Keep the bar short of full until the limit is reached.
     let shown = if p < 100.0 {
         p.round().min(99.0)
     } else {
@@ -56,13 +55,13 @@ pub fn snap_size(px: i32) -> u32 {
 
 type Rgba = [u8; 4];
 
-const PLATE: Rgba = [0x14, 0x14, 0x14, 0xFF];
-const GREEN: Rgba = [0x00, 0xFF, 0x88, 0xFF];
-const YELLOW: Rgba = [0xF2, 0xFF, 0x00, 0xFF];
-const RED: Rgba = [0xFF, 0x3F, 0x00, 0xFF];
+const TRACK: Rgba = [0x2A, 0x25, 0x24, 0xFF];
+const GREEN: Rgba = [0x74, 0xD4, 0xAE, 0xFF];
+const YELLOW: Rgba = [0xFF, 0xCE, 0x76, 0xFF];
+const RED: Rgba = [0xFF, 0x78, 0x67, 0xFF];
 const GREY: Rgba = [0xC7, 0xC7, 0xCC, 0xFF];
 
-/// Grade colour (dark-theme palette: the plate is always dark).
+/// Grade colour against the dark track.
 pub fn grade_rgba(g: Grade) -> Rgba {
     match g {
         Grade::Ok => GREEN,
@@ -71,20 +70,6 @@ pub fn grade_rgba(g: Grade) -> Rgba {
         Grade::Unknown => GREY,
     }
 }
-
-/// 3×5 pixel font, rows top to bottom, 3 bits per row (MSB = left).
-const DIGITS: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111],
-    [0b010, 0b110, 0b010, 0b010, 0b111],
-    [0b111, 0b001, 0b111, 0b100, 0b111],
-    [0b111, 0b001, 0b111, 0b001, 0b111],
-    [0b101, 0b101, 0b111, 0b001, 0b001],
-    [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
-    [0b111, 0b001, 0b001, 0b001, 0b001],
-    [0b111, 0b101, 0b111, 0b101, 0b111],
-    [0b111, 0b101, 0b111, 0b001, 0b111],
-];
 
 /// Source-over blend of `c` with coverage `a` (0–1) into pixel (x, y).
 fn blend(img: &mut [u8], size: u32, x: u32, y: u32, c: Rgba, a: f32) {
@@ -124,40 +109,27 @@ fn coverage(x: u32, y: u32, inside: impl Fn(f32, f32) -> bool) -> f32 {
     hits as f32 / (N * N) as f32
 }
 
-/// Keep the upper half of the artwork clear. The 3×5 stencil fits all three digits of
-/// 100 at 16 px, and scales continuously at 125% and 150%.
-pub(super) fn draw_usage_badge(img: &mut [u8], spec: &IconSpec, size: u32) {
+/// Confine the indicator to the bottom of the frame so the logo stays recognizable at 16 px.
+pub(super) fn draw_usage_bar(img: &mut [u8], spec: &IconSpec, size: u32) {
     let Some(value) = spec.figure else { return };
-    let digits = value.to_string();
-    let digits = digits.as_bytes();
     let unit = size as f32 / 16.0;
-    let edge = size as f32 - unit;
-    let left = edge - (4 * digits.len() + 1) as f32 * unit;
-    let top = edge - 7.0 * unit;
-    let radius = 1.5 * unit;
+    let left = 2.0 * unit;
+    let right = 14.0 * unit;
+    let top = 13.0 * unit;
+    let bottom = 15.0 * unit;
+    let radius = unit;
+    let fill = left + (right - left) * f32::from(value.min(100)) / 100.0;
     let inside = |x: f32, y: f32| {
-        let dx = x - x.clamp(left + radius, edge - radius);
-        let dy = y - y.clamp(top + radius, edge - radius);
+        let dx = x - x.clamp(left + radius, right - radius);
+        let dy = y - (top + radius);
         dx * dx + dy * dy <= radius * radius
     };
-    let ink = |x: f32, y: f32| {
-        let u = (x - left) / unit - 1.0;
-        let v = (y - top) / unit - 1.0;
-        if u < 0.0 || !(0.0..5.0).contains(&v) {
-            return false;
-        }
-        let col = u as usize;
-        let bit = col % 4;
-        bit < 3
-            && digits
-                .get(col / 4)
-                .is_some_and(|ch| DIGITS[(ch - b'0') as usize][v as usize] & (0b100 >> bit) != 0)
-    };
     let color = grade_rgba(spec.grade);
-    for y in top.floor() as u32..edge.ceil() as u32 {
-        for x in left.floor() as u32..edge.ceil() as u32 {
-            blend(img, size, x, y, PLATE, coverage(x, y, inside));
-            blend(img, size, x, y, color, coverage(x, y, ink));
+    for y in top.floor() as u32..bottom.ceil() as u32 {
+        for x in left.floor() as u32..right.ceil() as u32 {
+            blend(img, size, x, y, TRACK, coverage(x, y, inside));
+            let amount = coverage(x, y, |px, py| px < fill && inside(px, py));
+            blend(img, size, x, y, color, amount);
         }
     }
 }
@@ -172,20 +144,20 @@ mod tests {
     }
 
     #[test]
-    fn badge_preserves_the_artwork_outside_its_rectangle() {
+    fn bar_preserves_the_artwork_above_it() {
         for size in SIZES {
             let base = [0xe7, 0x4d, 0x25, 0xff].repeat((size * size) as usize);
             let mut rgba = base.clone();
-            draw_usage_badge(&mut rgba, &IconSpec::MARK, size);
+            draw_usage_bar(&mut rgba, &IconSpec::MARK, size);
             assert_eq!(rgba, base);
 
             let spec = IconSpec {
                 figure: Some(99),
                 grade: Grade::Critical,
             };
-            draw_usage_badge(&mut rgba, &spec, size);
-            let top_half = (size * size * 2) as usize;
-            assert_eq!(&rgba[..top_half], &base[..top_half]);
+            draw_usage_bar(&mut rgba, &spec, size);
+            let above_bar = (13 * size / 16 * size * 4) as usize;
+            assert_eq!(&rgba[..above_bar], &base[..above_bar]);
             assert!(rgba.chunks_exact(4).any(|p| p == RED));
             assert_eq!(
                 px(&rgba, size, size - 1, size - 1),
@@ -195,33 +167,26 @@ mod tests {
     }
 
     #[test]
-    fn badges_draw_two_or_three_digits_at_16_pixels() {
+    fn bar_shows_empty_half_and_full_usage_at_16_pixels() {
         let size = 16;
         let mut img = vec![0; (size * size * 4) as usize];
-        draw_usage_badge(
-            &mut img,
-            &IconSpec {
-                figure: Some(61),
-                grade: Grade::Warn,
-            },
-            size,
-        );
-        assert_eq!(px(&img, size, 7, 9), YELLOW);
-        assert_eq!(px(&img, size, 8, 10), PLATE);
-        assert_eq!(px(&img, size, 12, 9), YELLOW);
-        assert_eq!(px(&img, size, 15, 15)[3], 0);
-
-        img.fill(0);
-        draw_usage_badge(
-            &mut img,
-            &IconSpec {
-                figure: Some(100),
-                grade: Grade::Critical,
-            },
-            size,
-        );
-        for x in [4, 7, 11] {
-            assert_eq!(px(&img, size, x, 9), RED);
+        for (figure, grade, first, last) in [
+            (0, Grade::Ok, TRACK, TRACK),
+            (50, Grade::Warn, YELLOW, TRACK),
+            (100, Grade::Critical, RED, RED),
+        ] {
+            img.fill(0);
+            draw_usage_bar(
+                &mut img,
+                &IconSpec {
+                    figure: Some(figure),
+                    grade,
+                },
+                size,
+            );
+            assert_eq!(px(&img, size, 7, 13), first);
+            assert_eq!(px(&img, size, 8, 13), last);
+            assert_eq!(px(&img, size, 15, 15)[3], 0);
         }
     }
 

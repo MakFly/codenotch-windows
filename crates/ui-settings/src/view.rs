@@ -7,7 +7,7 @@ use crate::widgets::{self, glyph, nav_icon, FONT};
 use crate::Page;
 use codenotch_core::config::Config;
 use codenotch_core::secrets::{SecretKey, SecretValue};
-use codenotch_core::{Command, Event, Lang};
+use codenotch_core::{Command, Lang};
 use codenotch_ui_kit::controls::{
     self, InputEvent, InputState, SliderEvent, SliderState, SliderValue,
 };
@@ -460,13 +460,6 @@ impl SettingsView {
         subs.push(cx.observe_in(&model, window, |this, _, window, cx| {
             this.on_snapshot(window, cx)
         }));
-        subs.push(
-            cx.subscribe_in(&model, window, |this, _, event: &Event, _, cx| {
-                if let Event::Notice(text) = event {
-                    this.notice(text, cx);
-                }
-            }),
-        );
         for field in FIELDS {
             let input = inputs.get(field).clone();
             subs.push(cx.subscribe_in(
@@ -695,9 +688,20 @@ impl SettingsView {
 
     /// Apply an edit and save at once.
     pub fn commit(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        self.commit_inner(edit, true, cx);
+    }
+
+    /// Apply an edit and save at once without the "Saved" toast (the caller shows its own).
+    pub fn commit_quiet(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        self.commit_inner(edit, false, cx);
+    }
+
+    fn commit_inner(&mut self, edit: Edit, toast: bool, cx: &mut Context<Self>) {
         let before = self.edited.clone();
         match logic::apply(&mut self.edited, &edit) {
-            Ok(()) if self.edited != before || self.sync.has_pending() => self.send_now(cx),
+            Ok(()) if self.edited != before || self.sync.has_pending() => {
+                self.send_with_toast(toast, cx)
+            }
             Ok(()) => {}
             Err(refusal) => {
                 let lang = self.lang();
@@ -1967,7 +1971,7 @@ impl SettingsView {
         window.remove_window();
     }
 
-    /// The inset panel's header bar (shadcn `SiteHeader`, 48 px, 1 px bottom border): sidebar
+    /// The inset panel's header bar (shadcn `SiteHeader`, 48 px): sidebar
     /// toggle, a 16 px separator and the page title (16 px medium) on the left — the free part
     /// moves the window —, the page's actions and the caption buttons on the right.
     #[allow(clippy::too_many_arguments)]
@@ -1987,8 +1991,6 @@ impl SettingsView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .border_b_1()
-            .border_color(t_.border)
             .pl(px(if onboarding { self.content_pad() } else { 12. }))
             .when(!onboarding, |d| {
                 d.child(self.sidebar_toggle(t_, lang, window, cx)).child(

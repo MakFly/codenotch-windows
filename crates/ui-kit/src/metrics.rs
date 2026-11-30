@@ -78,8 +78,8 @@ pub const RESET_CARD_SHOW_MS: u64 = 6000;
 
 /// Default settings window size (logical px), shrunk to the work area of smaller screens
 /// ([`SETTINGS_MARGIN`] on every side) and centered.
-pub const SETTINGS_W: f32 = 1120.0;
-pub const SETTINGS_H: f32 = 900.0;
+pub const SETTINGS_W: f32 = 1872.0;
+pub const SETTINGS_H: f32 = 1100.0;
 /// Free space kept around the default settings window inside the work area (logical px).
 pub const SETTINGS_MARGIN: f32 = 24.0;
 /// Minimum size of the (resizable) settings window.

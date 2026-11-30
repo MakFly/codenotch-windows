@@ -202,6 +202,20 @@ impl<A> ToastQueue<A> {
         duration.map(|d| self.paused_since.unwrap_or(now) + d)
     }
 
+    /// Refresh an identical plain message already on screen, or add it on top.
+    fn push_message(&mut self, kind: ToastKind, message: SharedString, now: u64) -> ToastId {
+        let duration = kind.default_duration();
+        let existing = self
+            .entries
+            .iter()
+            .find(|e| !e.leaving() && e.kind == kind && e.message == message && e.action.is_none());
+        if let Some(id) = existing.map(|e| e.id) {
+            self.extend(id, duration, now);
+            return id;
+        }
+        self.push(kind, message, None, None, now)
+    }
+
     /// Add a toast on top. `duration`: `None` = the kind's default, `Some(None)` = sticky.
     pub fn push(
         &mut self,
@@ -776,14 +790,22 @@ impl Toaster {
 
     pub fn show(&mut self, options: ToastOptions, cx: &mut Context<Self>) -> ToastId {
         let now = self.now();
-        let extras = options.extras();
-        let id = self.queue.push(
-            options.kind,
-            options.message,
-            Some(extras),
-            options.duration,
-            now,
-        );
+        let id = if options.actions.is_empty()
+            && options.dismissible
+            && options.duration.is_none()
+            && options.kind.default_duration().is_some()
+        {
+            self.queue.push_message(options.kind, options.message, now)
+        } else {
+            let extras = options.extras();
+            self.queue.push(
+                options.kind,
+                options.message,
+                Some(extras),
+                options.duration,
+                now,
+            )
+        };
         log::debug!("toast {id} shown");
         cx.notify();
         id
@@ -1371,6 +1393,36 @@ mod tests {
         q.tick(4100);
         q.tick(4100 + EXIT_MS);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn repeated_plain_messages_refresh_the_same_toast() {
+        let mut q = q();
+        let id = q.push_message(ToastKind::Success, "Saved".into(), 0);
+        assert_eq!(q.push_message(ToastKind::Success, "Saved".into(), 50), id);
+        assert_eq!(q.push_message(ToastKind::Success, "Saved".into(), 100), id);
+        assert_eq!(q.visible_count(), 1);
+        assert_eq!(q.next_deadline(), Some(2100));
+        assert!(!q.tick(2000));
+        assert!(q.tick(2100));
+        assert_ne!(q.push_message(ToastKind::Success, "Saved".into(), 2101), id);
+    }
+
+    #[test]
+    fn plain_messages_are_distinct_from_other_kinds_texts_and_actions() {
+        let mut q = q().with_max_visible(4);
+        let action = q.push(ToastKind::Success, "Saved", Some(()), None, 0);
+        let plain = q.push_message(ToastKind::Success, "Saved".into(), 10);
+        q.push_message(ToastKind::Success, "Copied".into(), 20);
+        q.push_message(ToastKind::Error, "Saved".into(), 30);
+
+        assert_ne!(action, plain);
+        assert_eq!(
+            q.push_message(ToastKind::Success, "Saved".into(), 40),
+            plain
+        );
+        assert_eq!(q.visible_count(), 4);
+        assert_eq!(q.get(action).unwrap().deadline, Some(2000));
     }
 
     #[test]

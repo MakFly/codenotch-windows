@@ -6,8 +6,8 @@ use crate::logic::{self, Edit, Tone, UpdateAction};
 use crate::view::{Field, Limit, SettingsView};
 use crate::widgets::{
     self, caption, eid, fill_rest, group, item, item_disabled, mark_avatar, mark_for, note,
-    section_title, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION, CONTROL_H, DESC,
-    FONT, LOGO,
+    section, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION, CONTROL_H, DESC, FONT,
+    LOGO,
 };
 use crate::Page;
 use codenotch_core::config::{
@@ -293,16 +293,16 @@ impl SettingsView {
                 cx,
                 Edit::AntigravityModel,
             );
-            page = page
-                .child(section_title(t_, "Antigravity", false))
-                .child(group(
-                    t_,
-                    vec![
-                        item(t_, t(lang, "Notch reads").to_string(), None, limit)
-                            .into_any_element(),
-                        item(t_, t(lang, "Model data").to_string(), None, model).into_any_element(),
-                    ],
-                ));
+            page = page.child(section(
+                t_,
+                "Antigravity",
+                None,
+                vec![
+                    item(t_, t(lang, "Notch reads").to_string(), None, limit).into_any_element(),
+                    item(t_, t(lang, "Model data").to_string(), None, model).into_any_element(),
+                ],
+                false,
+            ));
         }
 
         // Claude Code hooks.
@@ -320,8 +320,10 @@ impl SettingsView {
         } else {
             t(lang, "Hooks not installed")
         };
-        page = page.child(section_title(t_, "Claude Code", false)).child(group(
+        page = page.child(section(
             t_,
+            "Claude Code",
+            None,
             vec![item(
                 t_,
                 t(lang, "Let Claude Code notify CodeNotch").to_string(),
@@ -329,6 +331,7 @@ impl SettingsView {
                 div().flex().items_center().gap(px(12.)).child(div().text_size(px(CAPTION)).text_color(t_.muted_foreground).child(status.to_string())).child(hooks_btn),
             )
             .into_any_element()],
+            false,
         ));
 
         // Add accounts.
@@ -366,13 +369,13 @@ impl SettingsView {
                 .into_any_element(),
             );
         }
-        page = page
-            .child(section_title(
-                t_,
-                t(lang, "Add an account").to_string(),
-                false,
-            ))
-            .child(group(t_, add_items));
+        page = page.child(section(
+            t_,
+            t(lang, "Add an account").to_string(),
+            None,
+            add_items,
+            false,
+        ));
 
         // Detected accounts the user removed: not added back by discovery until asked here.
         let removed = self.edited.settings.removed_accounts.clone();
@@ -412,12 +415,13 @@ impl SettingsView {
                 .into_any_element()
             })
             .collect();
-        page.child(section_title(
+        page.child(section(
             t_,
             t(lang, "Removed accounts").to_string(),
+            None,
+            rows,
             false,
         ))
-        .child(group(t_, rows))
     }
 
     /// The account cards in the order shown (the live preview order while a card is dragged):
@@ -835,9 +839,10 @@ impl SettingsView {
         let mut page = div()
             .flex()
             .flex_col()
-            .child(section_title(t_, t(lang, "Taskbar").to_string(), true))
-            .child(group(
+            .child(section(
                 t_,
+                t(lang, "Taskbar").to_string(),
+                None,
                 vec![item(
                     t_,
                     t(lang, "Show rings in").to_string(),
@@ -848,6 +853,7 @@ impl SettingsView {
                     taskbar,
                 )
                 .into_any_element()],
+                true,
             ));
 
         let show = self
@@ -1065,19 +1071,18 @@ impl SettingsView {
         } else {
             t(lang, "Notch")
         };
-        page = page
-            .child(section_title(t_, notch_title.to_string(), false))
-            .child(group(t_, notch));
+        page = page.child(section(t_, notch_title.to_string(), None, notch, false));
 
-        page.child(section_title(
+        page.child(section(
             t_,
             t(lang, "Usage Limits").to_string(),
+            None,
+            self.limits_items(t_, lang, cx),
             false,
         ))
-        .child(self.limits_group(t_, lang, cx))
     }
 
-    fn limits_group(&self, t_: &Theme, lang: Lang, cx: &mut Context<Self>) -> Div {
+    fn limits_items(&self, t_: &Theme, lang: Lang, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let st = &self.edited.settings;
         let transition = self.segmented(
             "transition",
@@ -1094,47 +1099,44 @@ impl SettingsView {
             ColorTransition::HardStep => t(lang, "Rings jump from green to amber at the watch limit, then to red at the critical limit."),
             ColorTransition::Ramp => t(lang, "Rings blend from green to amber up to the watch limit, then towards red at 100 %."),
         };
-        group(
-            t_,
-            vec![
-                item(
-                    t_,
-                    t(lang, "Colour transition").to_string(),
-                    Some(s(transition_caption)),
-                    transition,
-                )
-                .into_any_element(),
-                item(
-                    t_,
-                    t(lang, "Watch limit").to_string(),
-                    None,
-                    self.slider(Limit::Warn, t_, cx),
-                )
-                .into_any_element(),
-                item(
-                    t_,
-                    t(lang, "Critical limit").to_string(),
-                    None,
-                    self.slider(Limit::Critical, t_, cx),
-                )
-                .into_any_element(),
-                item(
-                    t_,
-                    t(lang, "Reset to defaults").to_string(),
-                    Some(s(tf(
-                        lang,
-                        "Watch {w} %, critical {c} %",
-                        &[
-                            ("w", &logic::WARN_DEFAULT.to_string()),
-                            ("c", &logic::CRIT_DEFAULT.to_string()),
-                        ],
-                    ))),
-                    Btn::new("limits-reset", t(lang, "Reset").to_string(), *t_)
-                        .on_click(self.on_view(cx, |this, w, cx| this.reset_limits(w, cx))),
-                )
-                .into_any_element(),
-            ],
-        )
+        vec![
+            item(
+                t_,
+                t(lang, "Colour transition").to_string(),
+                Some(s(transition_caption)),
+                transition,
+            )
+            .into_any_element(),
+            item(
+                t_,
+                t(lang, "Watch limit").to_string(),
+                None,
+                self.slider(Limit::Warn, t_, cx),
+            )
+            .into_any_element(),
+            item(
+                t_,
+                t(lang, "Critical limit").to_string(),
+                None,
+                self.slider(Limit::Critical, t_, cx),
+            )
+            .into_any_element(),
+            item(
+                t_,
+                t(lang, "Reset to defaults").to_string(),
+                Some(s(tf(
+                    lang,
+                    "Watch {w} %, critical {c} %",
+                    &[
+                        ("w", &logic::WARN_DEFAULT.to_string()),
+                        ("c", &logic::CRIT_DEFAULT.to_string()),
+                    ],
+                ))),
+                Btn::new("limits-reset", t(lang, "Reset").to_string(), *t_)
+                    .on_click(self.on_view(cx, |this, w, cx| this.reset_limits(w, cx))),
+            )
+            .into_any_element(),
+        ]
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1358,14 +1360,10 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .child(section_title(t_, t(lang, "Alerts").to_string(), true))
-            .child(group(t_, alerts))
-            .child(section_title(t_, t(lang, "Resets").to_string(), false))
-            .child(group(t_, resets))
-            .child(section_title(t_, "Telegram", false))
-            .child(group(t_, telegram))
-            .child(section_title(t_, "Discord", false))
-            .child(group(t_, discord))
+            .child(section(t_, t(lang, "Alerts").to_string(), None, alerts, true))
+            .child(section(t_, t(lang, "Resets").to_string(), None, resets, false))
+            .child(section(t_, "Telegram", None, telegram, false))
+            .child(section(t_, "Discord", None, discord, false))
             .child(caption(
                 t_,
                 t(lang, "Tokens and webhooks are kept in Windows Credential Manager (or the CODENOTCH_TELEGRAM_TOKEN / CODENOTCH_DISCORD_WEBHOOK variables), never in the config file.")
@@ -1458,7 +1456,8 @@ impl SettingsView {
 
     // The page itself: `pages_stats.rs`.
 
-    pub(crate) fn plans_group(
+    /// The "Plans" section of the statistics page.
+    pub(crate) fn plans_section(
         &mut self,
         snap: &Snapshot,
         t_: &Theme,
@@ -1467,7 +1466,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         // Every row: the same input width and a fixed suffix column, so the fields' right
-        // edges line up; all rows in one card, divided by hairlines.
+        // edges line up; all rows in one panel, divided by hairlines.
         let suffix = |text: &str| {
             div()
                 .flex_none()
@@ -1557,15 +1556,13 @@ impl SettingsView {
                 ),
             ));
         }
-        let rows = items
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| row.when(i > 0, |d| d.border_t_1().border_color(t_.border)));
-        div()
-            .flex()
-            .flex_col()
-            .child(crate::widgets::card(t_).children(rows))
-            .child(caption(t_, t(lang, "Monthly price of each plan, to compare with the API-equivalent cost. Leave empty to use the public list price when there is one, enter 0 to leave a plan out.").to_string()))
+        section(
+            t_,
+            t(lang, "Plans").to_string(),
+            Some(s(t(lang, "Monthly price of each plan, to compare with the API-equivalent cost. Leave empty to use the public list price when there is one, enter 0 to leave a plan out."))),
+            items.into_iter().map(IntoElement::into_any_element).collect(),
+            false,
+        )
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1631,7 +1628,10 @@ impl SettingsView {
             item(
                 t_,
                 t(lang, "Tray shows usage").to_string(),
-                Some(s(t(lang, "The tray icon tooltip lists the percentages."))),
+                Some(s(t(
+                    lang,
+                    "A bar on the tray icon shows the highest usage. Hover for exact percentages.",
+                ))),
                 self.toggle("tray", st.tray_shows_usage, t_, cx, Edit::TrayShowsUsage),
             )
             .into_any_element(),
@@ -1758,12 +1758,15 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .child(section_title(t_, t(lang, "App").to_string(), true))
-            .child(group(t_, app))
-            .child(section_title(t_, t(lang, "Updates").to_string(), false))
-            .child(group(t_, updates))
-            .child(section_title(t_, t(lang, "Data").to_string(), false))
-            .child(group(t_, data))
+            .child(section(t_, t(lang, "App").to_string(), None, app, true))
+            .child(section(
+                t_,
+                t(lang, "Updates").to_string(),
+                None,
+                updates,
+                false,
+            ))
+            .child(section(t_, t(lang, "Data").to_string(), None, data, false))
             .child(credits)
     }
 
@@ -1785,9 +1788,10 @@ impl SettingsView {
             0 => div()
                 .flex()
                 .flex_col()
-                .child(section_title(t_, t(lang, "Language").to_string(), true))
-                .child(group(
+                .child(section(
                     t_,
+                    t(lang, "Language").to_string(),
+                    None,
                     vec![item(
                         t_,
                         t(lang, "Language").to_string(),
@@ -1795,6 +1799,7 @@ impl SettingsView {
                         self.segmented("ob-language", Lang::ALL.iter().map(|l| (*l, l.native_name().to_string())).collect(), &st.lang(), t_, cx, Edit::Language),
                     )
                     .into_any_element()],
+                    true,
                 ))
                 .child(caption(t_, t(lang, "CodeNotch shows how much of your AI subscriptions you have used, in a small notch on the edge of the screen.").to_string())),
             1 => {
@@ -1829,25 +1834,31 @@ impl SettingsView {
                             .into_any_element(),
                     );
                 }
-                let mut d = div().flex().flex_col().child(section_title(t_, t(lang, "Accounts").to_string(), true));
-                if items.is_empty() {
-                    d = d.child(caption(t_, t(lang, "No account found yet.").to_string())).child(caption(
-                        t_,
-                        t(lang, "Sign in to Claude Code, Codex or another supported tool, then add it in Settings › Accounts.").to_string(),
-                    ));
+                let none = items.is_empty();
+                let desc = if none {
+                    t(lang, "No account found yet.")
                 } else {
-                    d = d.child(caption(t_, t(lang, "We found these accounts on this PC.").to_string())).child(group(t_, items));
-                }
-                d.child(group(
-                    t_,
-                    vec![item(
+                    t(lang, "We found these accounts on this PC.")
+                };
+                items.push(
+                    item(
                         t_,
                         t(lang, "Add a Claude account").to_string(),
                         None,
                         Btn::new("ob-add-claude", t(lang, "Add…").to_string(), *t_).on_click(self.on_command(Command::AddClaudeAccount)),
                     )
-                    .into_any_element()],
-                ))
+                    .into_any_element(),
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(section(t_, t(lang, "Accounts").to_string(), Some(s(desc)), items, true))
+                    .when(none, |d| {
+                        d.child(caption(
+                            t_,
+                            t(lang, "Sign in to Claude Code, Codex or another supported tool, then add it in Settings › Accounts.").to_string(),
+                        ))
+                    })
             }
             _ => {
                 let edge = self.segmented(
@@ -1866,9 +1877,10 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
-                    .child(section_title(t_, t(lang, "Notch").to_string(), true))
-                    .child(group(
+                    .child(section(
                         t_,
+                        t(lang, "Notch").to_string(),
+                        None,
                         vec![
                             item(t_, t(lang, "Edge").to_string(), Some(s(t(lang, "Hold Alt and drag the notch to move it later."))), edge).into_any_element(),
                             item(
@@ -1879,6 +1891,7 @@ impl SettingsView {
                             )
                             .into_any_element(),
                         ],
+                        true,
                     ))
             }
         };

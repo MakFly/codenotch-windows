@@ -5,7 +5,7 @@
 //!   toggles it), then Quit CodeNotch. Opens on left and right click. Rebuilt only when an
 //!   entry changed (language, game-mode switch).
 //! * Tooltip: "CodeNotch — Claude 61% · Codex 23%" (see [`model::tooltip_text`]).
-//! * Icon: application artwork; with `trayShowsUsage` it has a badge showing the worst
+//! * Icon: application artwork; with `trayShowsUsage` it has a bar showing the worst
 //!   headline percentage, coloured by grade.
 //!
 //! Call [`Tray::update`] on every snapshot (and periodically: the icon follows the figures).
@@ -157,7 +157,7 @@ fn make_icon(
     if rgba.len() != (size * size * 4) as usize {
         return Err(Error::other("incorrect tray artwork size"));
     }
-    icon::draw_usage_badge(&mut rgba, spec, size);
+    icon::draw_usage_bar(&mut rgba, spec, size);
     Icon::from_rgba(rgba, size, size).map_err(|e| Error::other(format!("bad tray icon: {e}")))
 }
 

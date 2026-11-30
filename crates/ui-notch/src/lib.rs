@@ -6,7 +6,7 @@
 //! Depends on `codenotch-core` + `codenotch-ui-kit` (+ gpui) only.
 //!
 //! Inputs: the [`UiModel`] entity (observed for snapshots, subscribed for `ResetDetected` →
-//! reset card and `Notice` → notice bubble). Outputs: `UiModel::send(Command)` only — refresh on
+//! reset card). The app can route notices here with [`show_notice`]. Outputs: `UiModel::send(Command)` — refresh on
 //! ring click, `OpenSettings` from the orb or the menu, `OpenUrl`, `SignIn`, `Quit`, and
 //! `SaveConfig` after a drag or a "Keep open" toggle (config is never mutated locally).
 //!
@@ -60,7 +60,22 @@ use codenotch_core::config::Edge;
 use codenotch_core::model::Event;
 use codenotch_ui_kit::window as kwin;
 use codenotch_ui_kit::UiModel;
-use gpui::{point, px, size, App, AppContext, Bounds, Entity, WindowOptions};
+use gpui::{point, px, size, App, AppContext, Bounds, Entity, Global, WindowHandle, WindowOptions};
+
+struct NotchWindow(WindowHandle<notch::NotchView>);
+
+impl Global for NotchWindow {}
+
+/// Show a notice bubble if the floating notch is visible.
+pub fn show_notice(text: &str, cx: &mut App) -> bool {
+    let Some(NotchWindow(handle)) = cx.try_global::<NotchWindow>() else {
+        return false;
+    };
+    let handle = *handle;
+    handle
+        .update(cx, |view, _, cx| view.show_notice(text, cx))
+        .unwrap_or(false)
+}
 
 /// Demo-only (`--preview-card`): keep the notch open with the first account's hover card, so the
 /// card can be captured without hovering. Call before [`open`].
@@ -81,10 +96,11 @@ pub fn open(model: Entity<UiModel>, cx: &mut App) {
         ..kwin::overlay_options(bounds)
     };
     let m = model.clone();
-    if let Err(err) = cx.open_window(opts, move |window, cx| {
+    match cx.open_window(opts, move |window, cx| {
         cx.new(|cx| notch::NotchView::new(m, window, cx))
     }) {
-        log::error!("cannot open the notch window: {err}");
+        Ok(handle) => cx.set_global(NotchWindow(handle)),
+        Err(err) => log::error!("cannot open the notch window: {err}"),
     }
     strip::install(&model, cx);
     cx.subscribe(&model, |model, event: &Event, cx| {

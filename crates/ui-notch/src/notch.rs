@@ -34,7 +34,7 @@ use crate::win32::{self, WinOps};
 use codenotch_core::config::{Edge, Settings, ShowMode};
 use codenotch_core::format::ForecastTone;
 use codenotch_core::i18n::Lang;
-use codenotch_core::model::{ActivityState, Command, Event, Snapshot};
+use codenotch_core::model::{ActivityState, Command, Snapshot};
 use codenotch_ui_kit::metrics::{STALE_OPACITY, WEEKLY_ARC_OPACITY, WEEKLY_TRACK_OPACITY};
 use codenotch_ui_kit::ring::{paint_arc, paint_disc, paint_ring, Cap};
 use codenotch_ui_kit::window::{self as kwin, DeviceRect, MonitorInfo};
@@ -247,19 +247,20 @@ pub(crate) struct NotchView {
 }
 
 impl NotchView {
+    pub(crate) fn show_notice(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.applied_visible == Some(false) {
+            return false;
+        }
+        self.notice = Some((text.to_owned(), self.now_ms() + NOTICE_MS));
+        cx.notify();
+        true
+    }
+
     pub(crate) fn new(model: Entity<UiModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |v, _, cx| {
             v.dirty = true;
             v.unhide(cx);
             cx.notify();
-        })
-        .detach();
-        cx.subscribe(&model, |v, _, ev: &Event, cx| {
-            if let Event::Notice(text) = ev {
-                let now = v.now_ms();
-                v.notice = Some((text.clone(), now + NOTICE_MS));
-                cx.notify();
-            }
         })
         .detach();
         cx.observe_window_appearance(window, |v, _, cx| {
