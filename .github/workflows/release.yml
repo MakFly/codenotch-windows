@@ -39,7 +39,12 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Releasing $version"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Installs the toolchain, components and targets pinned in rust-toolchain.toml.
+      - name: Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install
+          rustc --version
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -80,3 +85,54 @@ jobs:
             dist/CodeNotch-${{ steps.version.outputs.version }}.zip
             dist/CodeNotch-${{ steps.version.outputs.version }}.zip.sha256
             dist/update.json
+
+  publish-manifest:
+    name: Publish update.json
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      # Pushes straight to main and develop (no branch protection on this repo). Runs after the
+      # release is published, so the zip always exists before installed apps see the manifest.
+      # Commits pushed with GITHUB_TOKEN do not trigger other workflows (no CI run on them).
+      - name: Commit the release's update.json to main and develop
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern update.json --dir "$RUNNER_TEMP/manifest"
+          manifest="$RUNNER_TEMP/manifest/update.json"
+          cat "$manifest"
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git clone --quiet --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
+          cd repo
+          for branch in main develop; do
+            if ! git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+              echo "$branch does not exist, skipped"
+              continue
+            fi
+            for attempt in 1 2 3; do
+              # The branch tip, not the tag: main may have moved since the tag was pushed.
+              git fetch --quiet origin "$branch"
+              git checkout --quiet --force -B "$branch" "origin/$branch"
+              cp "$manifest" update.json
+              if git diff --quiet -- update.json; then
+                echo "$branch: update.json already up to date"
+                break
+              fi
+              git add update.json
+              git commit --quiet -m "chore: publish update manifest for $TAG"
+              if git push --quiet origin "HEAD:refs/heads/$branch"; then
+                echo "$branch: update.json published ($(git rev-parse --short HEAD))"
+                break
+              fi
+              if [ "$attempt" = 3 ]; then
+                echo "::error::Could not push update.json to $branch"
+                exit 1
+              fi
+              echo "$branch moved during the push, retrying"
+              sleep 5
+            done
+          done
