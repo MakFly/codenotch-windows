@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
@@ -26,9 +27,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # Installs the toolchain, components and targets pinned in rust-toolchain.toml.
+      - name: Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install
+          rustc --version
 
       - uses: Swatinem/rust-cache@v2
 

@@ -795,9 +795,14 @@ this member sent; sync goes on from then.
 
 ## Development
 
-**Requirements:** Windows, Rust stable with the MSVC toolchain, PowerShell 5.1 or later, and
-optionally GNU Make 4.x for Windows (`winget install ezwinports.make`) for the `make` targets.
-Hot reload also requires Bun.
+**Requirements:** Windows, [rustup](https://rustup.rs) with the MSVC toolchain, PowerShell 5.1 or
+later, and optionally GNU Make 4.x for Windows (`winget install ezwinports.make`) for the `make`
+targets. Hot reload also requires Bun.
+
+The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (with `rustfmt`,
+`clippy` and the `x86_64-pc-windows-msvc` target); rustup installs it on the first `cargo` call,
+and CI and the release workflow use the same file. To bump it, set `channel` to the new stable
+version (`rustup check` shows it), run `make ci` and fix any new clippy lints, then commit the file.
 
 ```powershell
 make demo        # debug build, then the GUI on made-up figures (no engine, no network)
@@ -895,8 +900,8 @@ cargo run -p codenotch-providers-extra --example live_check
 
 ### Continuous integration
 
-[`ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every pull request, on
-`windows-latest`: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings`.
+[`ci.yml`](.github/workflows/ci.yml) runs on every push to `main` or `develop` and every pull
+request targeting them, on `windows-latest`, with the toolchain from `rust-toolchain.toml`: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings`.
 The test suite is not run in CI (it is slow to build on hosted runners): run `make ci` (or
 `make test`) locally before pushing.
 
@@ -911,10 +916,13 @@ The test suite is not run in CI (it is slow to build on hosted runners): run `ma
    builds the release, packages it with [`scripts/dist.ps1`](scripts/dist.ps1) (the same script
    `make dist` runs) and publishes the GitHub release with the CHANGELOG section as notes and three
    assets: `CodeNotch-X.Y.Z.zip`, its `.sha256` and a ready `update.json`.
-5. Publish the update: replace the root `update.json` with the release's `update.json` asset
-   (`gh release download vX.Y.Z -p update.json --clobber`), adjust `notes` and, to force everyone
-   up, `min_version`, then commit and push it to `main`. Installed apps pick it up within 6 hours
-   (raw.githubusercontent.com may serve the old file for a few minutes).
+5. The update is published automatically: once the release is out, the workflow's
+   `publish-manifest` job commits the release's `update.json` to the root of `main` and `develop`
+   (`chore: publish update manifest for vX.Y.Z`, nothing if the file is already identical).
+   Installed apps pick it up within 6 hours (raw.githubusercontent.com may serve the old file for
+   a few minutes). Its `notes` are generic (`CodeNotch for Windows X.Y.Z.`) and `min_version` is
+   carried over: to change either, edit the root `update.json` on `main` afterwards (and on
+   `develop`) and push.
 
 Without the workflow, `make dist` builds the zip locally, you upload it to the release yourself,
 and `make update-manifest` writes `update.json` from that same zip.
