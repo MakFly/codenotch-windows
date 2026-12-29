@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.3.0 — 2026-12-30
+
+### Changed
+
+- The first automatic update check runs at start instead of 20 s later (on the updater's own
+  thread), so the settings sidebar's **Update** button shows as soon as the app opens. An
+  automatic check that fails (often no network yet at Windows logon) is retried silently after
+  15 s, 1 min, 5 min, then every 30 min until one succeeds, instead of waiting 6 h; a successful
+  check, manual or automatic, goes back to every 6 h, and `updateMode` `off` stops the retries.
+- New look for every window, after T3 Code's dark and light appearance: neutral surfaces (black
+  and #111 in dark, near-white and white in light), a sidebar of 32 px rows meeting the page at a
+  hairline, sections as a title over one 12 px-radius surface of hairline rows, and one blue
+  primary kept for the primary action, switches that are on, focus and selection. All text is
+  set in Inter (bundled; Segoe UI as the fallback) with semibold page headings and tabular
+  figures, and the settings icons are Lucide's (the caption buttons keep the Windows glyphs).
+  Status text (emerald, amber, red) passes 4.5:1 everywhere; meters, rings and the tray bar use
+  the matching fills. The notch pill is black or white with a hairline and its cards take the
+  raised surface; Claude's mark is drawn in its own orange.
+- Sharper text and icons: the settings window draws text with ClearType when Windows smooths
+  text with ClearType (following its subpixel order); the notch, its cards and the toasts keep
+  grayscale text, placed on whole pixels at 100 % scaling. Icons and provider marks are rendered
+  at their exact size on whole pixels instead of being scaled down from a double-size bitmap.
+  This comes from a copy of GPUI 0.2.2 in `vendor/gpui` with these changes
+  (`vendor/gpui/CODENOTCH.md`).
+- Accounts: the heading says which account runs out first before its reset (or that none does),
+  and each account is one row with its plan, a usage meter, the forecast or reset under it, the
+  switch and its menu, aligned in columns. Analytics opens with the API-equivalent cost of the
+  period against the plan price.
+- Buttons (32 px), selects, segmented controls, switches (30 × 18), inputs (a 3 px focus ring),
+  sliders, menus, tooltips, toasts and the remove dialog are restyled as one family with hover,
+  pressed, focus and disabled states.
+- The settings window opens at 1180 × 820 (still fitted to the work area).
+- New app icon: a white open ring closed by a blue notch on a near-black tile, drawn from a master SVG
+  (`crates/app/assets/codenotch-logo.svg`) with dedicated small frames.
+- Third-party notices (T3 Code, Inter, Lucide, GPUI, lobe-icons) are collected in
+  `THIRD_PARTY_NOTICES.md`, which now ships in the release folder.
+- While a newer version is on offer, the settings sidebar shows a blue **Update** button above
+  "Quit CodeNotch" (Apple's button blue in both themes, white text): "Update" over "Version 0.3.0
+  available" (or "ready to install"), "Downloading…" with the percent and a darker fill, then
+  "Restarting…". It stays through a re-check or a failed download, is an icon with a tooltip on
+  the collapsed rail, and works from the keyboard (Tab, Enter or Space). The download's progress
+  shows only there (no "Downloading…" toast).
+- A new version is no longer announced by a pop-up: the "CodeNotch 0.2.0 is available" toast
+  (**Update** / **Notes**) and the Windows notification are gone; the **Update** button replaces
+  them. A manual "Check for updates" that finds a version just takes its "Checking…" toast away;
+  "up to date", errors, required updates, "Restarting…", failed installs and "Updated to …" still
+  show a toast. The release notes moved to a small **Notes** button on the General → Updates row,
+  and the "Propose" mode now reads "an Update button appears in this window".
+- The tray menu starts with "Update to 0.3.0" ("Mettre à jour vers 0.3.0") while a version is on
+  offer, so it can be found with the settings window closed; it opens the settings window and is
+  hidden while a check, download or install runs.
+- A mouse press anywhere outside the open notch (left, right or middle button) folds it at once,
+  with its animation, and closes its card, instead of waiting for the fold delay; the click still
+  reaches the app behind (the buttons are polled while the notch is open, no global hook). The
+  same goes for a press on the empty parts of the notch's window. In "always" mode only the card
+  closes. The notch opens again when the pointer comes back. The taskbar strip's card also closes
+  on a press outside the strip and the card.
+- Hot reload sessions (`make dev`) now run the updater in a check-only mode: checks work, nothing
+  is ever installed (not even with `CODENOTCH_UPDATE_ALLOW_DEV=1`), a required update shows as a
+  plain offer and nothing downloads on its own. **Update** there is a dry run: the real download
+  and checks (size, SHA-256, package) with the progress in the button, into a temporary folder
+  deleted right after, without replacing a file, restarting, or writing to the `updates` folder;
+  the button and the General row then read "Downloaded, not installed (dev mode)", a click runs it
+  again and a re-check returns to the plain offer. A failed download is reported as usual. An exe
+  run from a cargo `target\` folder still answers "Self-update is off for development builds."
+  (reworded from "... (running from a target folder)").
+- Hot reload sessions keep their data between two `make dev`: the data folder is `.dev\state` at
+  the repository root (git-ignored, kept by `cargo clean`) instead of a temporary folder deleted
+  on exit, so settings and the finished onboarding stay. A `CODENOTCH_DATA_DIR` already set is
+  used instead. `make dev FRESH=1` (`--fresh`) deletes `.dev\state` first, and only that folder.
+  The exes run from `.dev\bin` (a copy still running there is moved aside), so hooks installed
+  from a session keep pointing at an existing `codenotch-hook.exe`. A session no longer changes
+  the Windows "Open at login" entry, which belongs to the installed app.
+- Analytics page reworked around the four charts, which are unchanged. The paid / used story is
+  told once by the heading; the filters sit on one row (period on the left, provider and model on
+  the right); the period summary is one untitled surface of six figures in a 3 × 2 grid (2 × 3
+  when narrow) — API-equivalent cost, monthly projection, tokens, sessions, cache hit rate, active
+  days — each with one caption line and details on hover; a line under it names the models that
+  have no public price. The "Plans" section merges outcome and price: one row per Claude Code /
+  Codex plan with used vs paid over the period on one meter (×N, green once the plan pays off)
+  next to its monthly price field, and the dollar rate last. Plans of providers that keep no
+  usage log on the PC (Cursor, Grok, Copilot…) no longer show a price field (their saved prices
+  are kept) and a caption says they are not compared.
+- Analytics no longer blanks during a refresh or a period change: the previous figures stay,
+  dimmed, until the new ones arrive. Opening the page with nothing computed starts the
+  computation by itself (once; "Retry" after an error), and the first automatic run starts 2 s
+  after launch instead of 10 s.
+- Built-in API prices read on 2026-12-29: Claude Opus 5.6 and Sonnet 5.6, and OpenAI GPT-5.3
+  Codex, GPT-5.4 (mini, nano, pro), GPT-5.5 (pro), GPT-5.6 (sol, terra, luna) and the GPT-6 line
+  (astra, sol, terra, luna and their 6.1 / 6.2 / 6.3 versions), with GPT-5.6 / 6.x cache writes at
+  1.25 × input (30 minutes) and 2.5 × input (12 hours). Their tokens were counted as unpriced
+  until now. Costs are worked out from the cached token counts on every refresh, so existing
+  data is priced at once.
+
+### Fixed
+
+- Codex cache writes were counted twice (once inside the input tokens, once as cache writes), in
+  token totals and costs. They are now counted once, at the cache-write rate (ordinary input = input − cached − cache
+  writes, as OpenAI's prompt-caching guide bills it), including the data already in
+  `analytics-cache.json`.
+- "Check for updates" in a hot reload session (`make dev`) always failed with "the check could
+  not start": the session ran without an updater at all.
+- Quitting could lose the last settings change: edits still in the settings window's short
+  debounce were sent after the engine had stopped, and a save sent just before quitting could be
+  overtaken by the stop. They are now sent first and written before the engine stops (the hot
+  reloader closing stdin goes through the same path). A hot reload session also quits cleanly on
+  Ctrl+C / Ctrl+Break reaching it instead of being ended on the spot.
+- A `config.gpui.json` that fails to load (invalid JSON, or held by another program) is no longer
+  replaced by defaults: the read is retried briefly on a sharing violation, and while the error
+  stands nothing the app does on its own (discovery, sign-in, hooks result, recentre) writes the
+  file, prunes state of unseen accounts, prunes history or shows the welcome screen. An explicit
+  save first copies the file to a new `config.gpui.unreadable-<date>-<time>.json` and is refused if
+  the copy fails. Loading no longer writes `config.gpui.unreadable.json`.
+- `codenotch-hook.exe` returns in a few milliseconds instead of ~300 ms when CodeNotch is closed: it
+  checks the TCP listener table before connecting (and connects as before if the check fails).
+- GitHub Copilot uses the active GitHub CLI account's token from a multi-account `hosts.yml`, never
+  another account's; when that token is in the keyring, `gh auth token` provides it.
+- serde_json updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+
 ## 0.2.0 — 2026-11-30
 
 ### Added
@@ -160,7 +279,7 @@ from it.
 What was checked: the workspace builds, the tests pass, clippy is clean, `--version`, `doctor` and
 `--once` run, and the analytics indexer ran on real transcripts.
 
-## 0.3.0
+## Earlier 0.3.0 (before the rebuild, never released)
 
 Reconstruction after the 0.2.1 repository was lost.
 

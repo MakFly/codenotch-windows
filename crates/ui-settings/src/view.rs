@@ -3,7 +3,7 @@
 
 use crate::i18n::t;
 use crate::logic::{self, Edit, FieldError, Sync};
-use crate::widgets::{self, glyph, nav_icon, FONT};
+use crate::widgets::{self, glyph, DESC as DESC_SIZE, FONT};
 use crate::Page;
 use codenotch_core::config::Config;
 use codenotch_core::secrets::{SecretKey, SecretValue};
@@ -13,8 +13,8 @@ use codenotch_ui_kit::controls::{
 };
 use codenotch_ui_kit::metrics::{
     SETTINGS_AUTO_COLLAPSE_W, SETTINGS_CAPTION_W, SETTINGS_CONTENT_MAX_W, SETTINGS_CONTENT_PAD,
-    SETTINGS_CONTENT_PAD_NARROW, SETTINGS_HEADER_H, SETTINGS_INSET_MARGIN, SETTINGS_INSET_RADIUS,
-    SETTINGS_SIDEBAR_ANIM_MS, SETTINGS_SIDEBAR_RAIL_W, SETTINGS_SIDEBAR_W, SETTINGS_STATS_MAX_W,
+    SETTINGS_CONTENT_PAD_NARROW, SETTINGS_HEADER_H, SETTINGS_SIDEBAR_ANIM_MS,
+    SETTINGS_SIDEBAR_RAIL_W, SETTINGS_SIDEBAR_W, SETTINGS_STATS_MAX_W,
 };
 use codenotch_ui_kit::toast::{self, ToastId, ToastKind, ToastOptions, Toaster};
 use codenotch_ui_kit::window::MonitorInfo;
@@ -97,7 +97,9 @@ pub(crate) enum Limit {
 /// focuses the first plan price field, shows the heatmap / hours tooltip of a cell, the account
 /// drag preview, or forces the sidebar collapsed / `expanded` (nothing saved). `toasts=demo`
 /// (or `demo-br`, bottom-right) shows a sticky success (with an action) + loading + error stack;
-/// `confirm-remove=<index>` opens the remove-account dialog of that account.
+/// `confirm-remove=<index>` opens the remove-account dialog of that account. `lang=fr|en` shows
+/// the window in that language, `page=<name>` opens that page (`onboarding` and `teams`
+/// included), `scroll=<px>` scrolls the page body down once laid out (nothing saved).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct DevUi {
     pub focus_plan: bool,
@@ -110,6 +112,12 @@ pub(crate) struct DevUi {
     pub toasts: Option<String>,
     /// Open the remove-account dialog for the account at this index, once.
     pub confirm_remove: Option<usize>,
+    /// Language shown instead of the config's.
+    pub lang: Option<Lang>,
+    /// Page opened at start (bypasses the Teams availability rule).
+    pub page: Option<Page>,
+    /// Scroll the page body down by this many px once, after the first layout.
+    pub scroll: Option<f32>,
 }
 
 impl DevUi {
@@ -128,6 +136,26 @@ impl DevUi {
                 }
                 "toasts" if !value.is_empty() => dev.toasts = Some(value.to_string()),
                 "confirm-remove" => dev.confirm_remove = value.parse().ok(),
+                "lang" => {
+                    dev.lang = match value {
+                        "fr" => Some(Lang::Fr),
+                        "en" => Some(Lang::En),
+                        _ => None,
+                    }
+                }
+                "page" => {
+                    dev.page = match value {
+                        "onboarding" => Some(Page::Onboarding),
+                        "accounts" => Some(Page::Accounts),
+                        "appearance" => Some(Page::Appearance),
+                        "notifications" => Some(Page::Notifications),
+                        "analytics" => Some(Page::Analytics),
+                        "teams" => Some(Page::Teams),
+                        "general" => Some(Page::General),
+                        _ => None,
+                    }
+                }
+                "scroll" => dev.scroll = value.parse().ok().filter(|v: &f32| *v > 0.0),
                 "sidebar" => {
                     dev.sidebar = match value {
                         "collapsed" => Some(true),
@@ -196,6 +224,8 @@ pub(crate) struct SettingsView {
     confirm_ok: FocusHandle,
     root_focus: FocusHandle,
     nav_focus: Vec<FocusHandle>,
+    /// The sidebar's update button (a tab stop only while it is shown and clickable).
+    update_focus: FocusHandle,
     quit_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub monitors: Vec<MonitorInfo>,
@@ -214,6 +244,9 @@ pub(crate) struct SettingsView {
     pub adding_custom: bool,
     /// `generated_at` of the analytics shown when Refresh was pressed (0 = none).
     pub analytics_requested: Option<i64>,
+    /// This window already asked for analytics by itself (the page opened with nothing
+    /// computed): never again, whatever the engine answers.
+    pub analytics_auto: bool,
     /// Statistics page filters and chart metric (local, not saved).
     pub stats: crate::stats::StatsUi,
     component_dark: Option<bool>,
@@ -249,10 +282,12 @@ pub(crate) struct SettingsView {
     subs: Vec<Subscription>,
 }
 
-/// Outer width of the expanded sidebar (the inset panel follows with no margin).
+/// Content width of the onboarding steps.
+pub(crate) const ONBOARDING_MAX_W: f32 = 640.0;
+/// Width of the expanded sidebar (the page meets it at one edge).
 const SIDEBAR_OPEN_W: f32 = SETTINGS_SIDEBAR_W;
-/// Outer width of the collapsed sidebar: the icon rail plus the inset margin before the panel.
-const SIDEBAR_RAIL_OUTER_W: f32 = SETTINGS_SIDEBAR_RAIL_W + SETTINGS_INSET_MARGIN;
+/// Width of the collapsed sidebar: the icon rail.
+const SIDEBAR_RAIL_OUTER_W: f32 = SETTINGS_SIDEBAR_RAIL_W;
 
 /// Whether the sidebar shows as the icon rail: the saved preference, except in a narrow window
 /// where it is collapsed unless expanded for this session.
@@ -321,7 +356,7 @@ pub(crate) fn page_title(page: Page) -> &'static str {
     }
 }
 
-/// Navigation glyph (Segoe Fluent Icons) per page.
+/// Navigation icon (Lucide) per page.
 fn page_glyph(page: Page) -> &'static str {
     match page {
         Page::Accounts => glyph::ACCOUNTS,
@@ -359,7 +394,8 @@ impl Caption {
         }
     }
 
-    /// Segoe Fluent glyph; the maximise button shows "restore" while maximised.
+    /// Segoe Fluent glyph (native caption look); the maximise button shows "restore" while
+    /// maximised.
     fn glyph(self, maximized: bool) -> &'static str {
         match self {
             Caption::Minimize => glyph::MINIMIZE,
@@ -503,6 +539,8 @@ impl SettingsView {
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
         let sync = Sync::new(edited.clone());
+        let dev = DevUi::from_env();
+        let page = dev.page.unwrap_or(page);
         Self {
             model,
             page,
@@ -520,6 +558,7 @@ impl SettingsView {
             confirm_ok: cx.focus_handle(),
             root_focus,
             nav_focus: NAV.iter().map(|_| cx.focus_handle()).collect(),
+            update_focus: cx.focus_handle(),
             quit_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             monitors: codenotch_ui_kit::window::monitors(),
@@ -535,10 +574,11 @@ impl SettingsView {
             renaming: None,
             adding_custom: false,
             analytics_requested: None,
+            analytics_auto: false,
             stats: Default::default(),
             component_dark: None,
             focused_input: None,
-            dev: DevUi::from_env(),
+            dev,
             reorder: None,
             drag_scroll: 0.0,
             drag_scroll_task: None,
@@ -565,19 +605,15 @@ impl SettingsView {
         }
     }
 
-    /// Width of the page's content column for the current window and sidebar: the inset panel
-    /// minus its border and the body padding, at most `max_w`.
+    /// Width of the page's content column for the current window and sidebar: the page minus
+    /// the body padding, at most `max_w`.
     pub fn content_width(&self, window: &Window, max_w: f32) -> f32 {
         let left = if self.page == Page::Onboarding {
-            SETTINGS_INSET_MARGIN
+            0.0
         } else {
             self.sidebar_w
         };
-        let w = f32::from(window.viewport_size().width)
-            - left
-            - SETTINGS_INSET_MARGIN
-            - 2.0
-            - 2.0 * self.content_pad();
+        let w = f32::from(window.viewport_size().width) - left - 2.0 * self.content_pad();
         w.clamp(300.0, max_w)
     }
 
@@ -655,7 +691,7 @@ impl SettingsView {
     }
 
     pub fn lang(&self) -> Lang {
-        self.edited.settings.lang()
+        self.dev.lang.unwrap_or_else(|| self.edited.settings.lang())
     }
 
     /// Switch page (sidebar, onboarding end, `open_onboarding` on an open window).
@@ -917,15 +953,16 @@ impl SettingsView {
         cx.stop_propagation();
     }
 
-    /// shadcn AlertDialog: dimmed backdrop over the whole window, centred card with title,
-    /// description and Cancel (outline) / Remove (destructive).
+    /// Confirmation dialog: dimmed backdrop over the whole window, a centred popover-material
+    /// panel with a semibold title, the description and Cancel (outline) / Remove (destructive)
+    /// in a footer.
     fn render_remove_dialog(&self, t_: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.confirm_remove.clone()?;
         let account = self.edited.account(&id)?;
         let lang = self.lang();
         let name = account.name.clone();
         let detected = !account.uses_custom_endpoint();
-        let backdrop = if t_.dark { 0.6 } else { 0.5 };
+        let backdrop = if t_.dark { 0.55 } else { 0.32 };
         let cancel = self.on_view(cx, |this, window, cx| this.cancel_remove(window, cx));
         let confirm = self.on_view(cx, |this, window, cx| this.confirm_remove_now(window, cx));
         let backdrop_click = self.on_view(cx, |this, window, cx| this.cancel_remove(window, cx));
@@ -935,7 +972,7 @@ impl SettingsView {
             .gap(px(8.))
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(20.))
                     .line_height(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t_.foreground)
@@ -955,34 +992,40 @@ impl SettingsView {
         if detected {
             text = text.child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
+                    .text_size(px(DESC_SIZE))
+                    .line_height(px(16.))
                     .text_color(t_.muted_foreground)
                     .child(t(lang, "A detected account is not added back automatically: find it under Removed accounts to add it again.").to_string()),
             );
         }
+        // T3 Code's dialog: a 16 px-radius popover, the text block padded 24 px, the buttons
+        // right-aligned in a footer on the quiet fill under a hairline.
         let card = div()
             .id("remove-dialog")
             .w(px(460.))
             .max_w_full()
             .mx(px(16.))
-            .p(px(24.))
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .rounded(px(widgets::RADIUS + 2.))
-            .bg(t_.background)
+            .rounded(px(16.))
+            .bg(t_.popover)
             .border_1()
-            .border_color(t_.border)
+            .border_color(t_.popover_border)
             .shadow_lg()
             // Clicks inside the card never reach the backdrop.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(text)
+            .child(text.p(px(24.)))
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
+                    .px(px(24.))
+                    .py(px(16.))
+                    .border_t_1()
+                    .border_color(t_.border)
+                    .bg(t_.muted.opacity(0.72))
+                    .rounded_b(px(15.))
                     .child(
                         widgets::Btn::new("remove-cancel", t(lang, "Cancel").to_string(), *t_)
                             .focus(self.confirm_cancel.clone())
@@ -990,7 +1033,7 @@ impl SettingsView {
                     )
                     .child(
                         widgets::Btn::new("remove-ok", t(lang, "Remove").to_string(), *t_)
-                            .kind(widgets::BtnKind::Destructive)
+                            .kind(widgets::BtnKind::DestructiveSolid)
                             .focus(self.confirm_ok.clone())
                             .on_click(confirm),
                     ),
@@ -1655,8 +1698,11 @@ impl SettingsView {
     // Chrome
     // -----------------------------------------------------------------------------------------
 
-    /// Inset sidebar with distinct monitoring and preferences groups. The 48 px icon rail keeps
-    /// the same order and exposes the hidden labels as tooltips.
+    /// The sidebar: a flat tone meeting the page at a 1 px hairline. 32 px rows (muted text at
+    /// 80 %, a 16 px Lucide icon), the selected one a quiet fill with full-strength medium
+    /// text; a little space
+    /// (no label) between the monitoring pages and the preferences; Quit at the bottom. The
+    /// icon rail keeps the same order and exposes the hidden labels as tooltips.
     fn render_sidebar(
         &self,
         t_: &Theme,
@@ -1667,47 +1713,52 @@ impl SettingsView {
         let keyboard = controls::focus_visible(cx);
         let progress = sidebar_progress(self.sidebar_w);
         let rail = progress <= 0.001;
-        // Labels fade out faster than the width closes (no clipped text under the panel).
+        // Labels fade out faster than the width closes (no clipped text under the page).
         let label_alpha = progress * progress;
         let theme = *t_;
         let padding = px(8. + 4. * progress);
-        let active_fill =
-            codenotch_ui_kit::theme::lerp(t_.sidebar_accent, t_.sidebar_active_icon, 0.10);
         let nav_item = |id: gpui::ElementId,
                         selected: bool,
                         focused: bool,
                         icon: &'static str,
                         label: String| {
+            let strong = t_.sidebar_foreground;
+            let (fg, icon_fg) = if selected {
+                (strong, strong)
+            } else {
+                (
+                    t_.muted_foreground.opacity(0.8),
+                    codenotch_ui_kit::theme::lerp(t_.sidebar, t_.muted_foreground, 0.85),
+                )
+            };
+            let group: gpui::SharedString = format!("nav-row-{id:?}").into();
             div()
                 .id(id)
-                .h(px(34.))
+                .group(group.clone())
+                .h(px(32.))
                 .flex_shrink_0()
-                .px(px(8.))
+                .px(px(10.))
                 .rounded(px(widgets::RADIUS))
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(8.))
                 .cursor_pointer()
-                .text_color(t_.foreground)
+                .text_color(fg)
                 .when(selected, |d| {
-                    d.bg(active_fill).font_weight(FontWeight::SEMIBOLD)
+                    d.bg(t_.sidebar_accent).font_weight(FontWeight::MEDIUM)
                 })
-                .hover(|s| {
-                    s.bg(if selected {
-                        active_fill
-                    } else {
-                        t_.sidebar_accent
-                    })
+                .when(!selected, |d| {
+                    d.hover(|s| s.bg(t_.sidebar_hover).text_color(strong))
                 })
+                .active(|s| s.bg(t_.sidebar_accent).text_color(strong))
                 .when(focused, |d| {
                     d.child(widgets::focus_ring(t_, widgets::RADIUS))
                 })
-                .child(nav_icon(t_, icon).text_color(if selected {
-                    t_.sidebar_active_icon
-                } else {
-                    t_.muted_foreground
-                }))
+                .child(
+                    widgets::icon(icon, widgets::ICON, icon_fg)
+                        .group_hover(group, move |s| s.text_color(strong)),
+                )
                 .when(!rail, |d| {
                     d.child(
                         div()
@@ -1730,33 +1781,11 @@ impl SettingsView {
             .py(px(8.))
             .flex()
             .flex_col()
-            .gap(px(3.));
+            .gap(px(2.));
         for (i, page) in self.nav_pages().into_iter().enumerate() {
-            let section = match page {
-                Page::Accounts => Some("Monitoring"),
-                Page::Appearance => Some("Preferences"),
-                _ => None,
-            };
-            if let Some(section) = section {
-                if page == Page::Appearance {
-                    nav = nav.child(div().h(px(9.)).flex_none());
-                }
-                if !rail {
-                    nav = nav.child(
-                        div()
-                            .h(px(20. * progress))
-                            .flex_none()
-                            .overflow_hidden()
-                            .px(px(8.))
-                            .text_size(px(11.))
-                            .line_height(px(17.))
-                            .whitespace_nowrap()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t_.muted_foreground)
-                            .opacity(label_alpha)
-                            .child(t(lang, section).to_string()),
-                    );
-                }
+            if page == Page::Appearance {
+                // The preferences follow the monitoring pages after a little air, no label.
+                nav = nav.child(div().h(px(14.)).flex_none());
             }
             let selected = self.page == page;
             let focused = keyboard && self.nav_focus[i].is_focused(window);
@@ -1775,54 +1804,60 @@ impl SettingsView {
             }));
             nav = nav.child(SideTip::new(("nav-tip", i), theme, label, item).disabled(!rail));
         }
+        let update = {
+            let snap = &self.model.read(cx).snapshot;
+            logic::update_button(lang, &snap.update, snap.update_version.as_deref())
+        }
+        .map(|b| self.update_button(b, t_, rail, label_alpha, keyboard, window, cx));
         let quit = self.on_command(Command::Quit);
         let quit_label = t(lang, "Quit CodeNotch").to_string();
-        let footer = div().flex_none().px(padding).py(px(8.)).child(
-            div()
-                .border_t_1()
-                .border_color(t_.sidebar_border)
-                .pt(px(8.))
-                .child(
-                    SideTip::new(
-                        "nav-quit-tip",
-                        theme,
-                        quit_label.clone(),
-                        nav_item(
-                            "nav-quit".into(),
-                            false,
-                            keyboard && self.quit_focus.is_focused(window),
-                            glyph::QUIT,
-                            quit_label,
-                        )
-                        .text_color(t_.muted_foreground)
-                        .track_focus(&self.quit_focus.clone().tab_stop(true))
-                        .on_click(move |_, window, cx| quit(window, cx))
-                        .on_key_down(cx.listener(
-                            |this, event: &KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    cx.stop_propagation();
-                                    this.send(Command::Quit, cx);
-                                }
-                            },
-                        )),
+        let footer = div()
+            .flex_none()
+            .px(padding)
+            .pt(px(4.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(update)
+            .child(
+                SideTip::new(
+                    "nav-quit-tip",
+                    theme,
+                    quit_label.clone(),
+                    nav_item(
+                        "nav-quit".into(),
+                        false,
+                        keyboard && self.quit_focus.is_focused(window),
+                        glyph::QUIT,
+                        quit_label,
                     )
-                    .disabled(!rail),
-                ),
-        );
-        // Identity: the 32 px logo (centred on the rail like the glyphs) and the name, level
-        // with the panel's header bar; it moves the window like a title bar.
+                    .track_focus(&self.quit_focus.clone().tab_stop(true))
+                    .on_click(move |_, window, cx| quit(window, cx))
+                    .on_key_down(cx.listener(
+                        |this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                this.send(Command::Quit, cx);
+                            }
+                        },
+                    )),
+                )
+                .disabled(!rail),
+            );
+        // Identity: the 24 px logo (centred on the rail like the glyphs) and the name, level
+        // with the page's header strip; it moves the window like a title bar.
         let identity = self
             .drag_region()
             .flex_none()
-            .h(px(SETTINGS_INSET_MARGIN + SETTINGS_HEADER_H))
-            .pt(px(SETTINGS_INSET_MARGIN))
-            .px(padding)
+            .h(px(SETTINGS_HEADER_H + 4.))
+            .pl(padding + px(6.))
             .flex()
             .items_center()
             .gap(px(10.))
             .child(
                 gpui::img(crate::SIDEBAR_LOGO_ASSET)
-                    .size(px(32.))
+                    .size(px(24.))
                     .flex_none(),
             )
             .when(!rail, |d| {
@@ -1838,17 +1873,17 @@ impl SettingsView {
                         .child("CodeNotch"),
                 )
             });
-        // The column is as wide as the rail / the expanded sidebar; while collapsed the outer
-        // box adds the inset margin before the panel.
-        let inner_w = self.sidebar_w - SETTINGS_INSET_MARGIN * (1.0 - progress);
         div()
             .w(px(self.sidebar_w))
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
+            .bg(t_.sidebar)
+            .border_r_1()
+            .border_color(t_.border)
             .child(
                 div()
-                    .w(px(inner_w))
+                    .w(px(self.sidebar_w))
                     .h_full()
                     .flex()
                     .flex_col()
@@ -1858,8 +1893,113 @@ impl SettingsView {
             )
     }
 
-    /// The sidebar toggle of the header bar (shadcn `SidebarTrigger`): ghost 28 px icon button
-    /// with the "panel left" icon; Ctrl+B does the same.
+    /// The update button above Quit (see [`logic::update_button`]): Apple's button blue
+    /// (`Theme::update_button`, the same in both themes) with white text, as wide as the nav
+    /// rows; the 16 px Lucide "download" icon, then "Update" over the version's state. On the
+    /// rail it is a 32 px icon button whose tooltip carries both lines. While downloading the
+    /// done part is filled a shade darker; while busy it is neither clickable nor a tab stop.
+    /// The labels fade and never wrap during the collapse, as the nav rows' do.
+    #[allow(clippy::too_many_arguments)]
+    fn update_button(
+        &self,
+        b: logic::UpdateButton,
+        t_: &Theme,
+        rail: bool,
+        label_alpha: f32,
+        keyboard: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *t_;
+        let white = gpui::white();
+        let enabled = !b.busy;
+        let focused = enabled && keyboard && self.update_focus.is_focused(window);
+        let tip = logic::update_button_tip(&b);
+        let mut button = div()
+            .id("nav-update")
+            .relative()
+            .flex_shrink_0()
+            .when(rail, |d| d.h(px(32.)))
+            .when(!rail, |d| d.py(px(6.)))
+            .px(px(10.))
+            .rounded(px(widgets::RADIUS))
+            .bg(theme.update_button)
+            .text_color(white)
+            .flex()
+            .items_center()
+            .gap(px(8.));
+        if let Some(pct) = b.progress {
+            // The done part, a shade darker, rounded at both ends so it never pokes out of the
+            // button's corners.
+            button = button.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(gpui::relative(f32::from(pct) / 100.0))
+                    .rounded(px(widgets::RADIUS))
+                    .bg(theme.update_button_progress),
+            );
+        }
+        if enabled {
+            button = button
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.update_button_hover))
+                .active(|s| s.bg(theme.update_button_active))
+                .track_focus(&self.update_focus.clone().tab_stop(true))
+                .on_click(cx.listener(|this, _, _, cx| this.send(Command::InstallUpdate, cx)))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.send(Command::InstallUpdate, cx);
+                    }
+                }));
+        }
+        if focused {
+            // The standard ring outside, and a white one inside: the primary ring alone reads
+            // poorly against the blue it surrounds.
+            button = button
+                .child(widgets::focus_ring(t_, widgets::RADIUS))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(2.))
+                        .right(px(2.))
+                        .bottom(px(2.))
+                        .border(px(2.))
+                        .rounded(px(widgets::RADIUS - 2.))
+                        .border_color(white),
+                );
+        }
+        button = button.child(widgets::icon(glyph::UPDATE, widgets::ICON, white));
+        if !rail {
+            button = button.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .opacity(label_alpha)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(FONT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(b.title),
+                    )
+                    .child(div().text_size(px(DESC_SIZE)).child(b.detail)),
+            );
+        }
+        SideTip::new("nav-update-tip", theme, tip, button)
+            .disabled(!rail)
+            .into_any_element()
+    }
+
+    /// The sidebar toggle of the header strip: a ghost 28 px icon button with the Lucide
+    /// "panel left" icon; Ctrl+B does the same.
     fn sidebar_toggle(
         &self,
         t_: &Theme,
@@ -1874,20 +2014,25 @@ impl SettingsView {
             .id("sidebar-toggle")
             .relative()
             .flex_none()
-            .size(px(28.))
+            .size(px(widgets::CONTROL_H_SM))
             .rounded(px(widgets::RADIUS))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .group("sidebar-toggle")
             .hover(|s| s.bg(t_.accent))
+            .active(|s| s.bg(t_.accent))
             .track_focus(&self.toggle_focus.clone().tab_stop(true))
             .when(focused, |d| {
                 d.child(widgets::focus_ring(t_, widgets::RADIUS))
             })
             .tooltip(move |_, cx| widgets::tip_view(tip.clone(), theme, cx))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-            .child(panel_left_icon(t_))
+            .child(
+                widgets::icon(glyph::SIDEBAR, widgets::ICON, t_.muted_foreground)
+                    .group_hover("sidebar-toggle", |s| s.text_color(theme.foreground)),
+            )
     }
 
     /// A part of the window that moves it like a title bar: native `HTCAPTION` hit-test region
@@ -1910,8 +2055,8 @@ impl SettingsView {
             })
     }
 
-    /// One caption button (46 px wide, as tall as the header bar, flush with the panel's
-    /// top-right corner; the close button follows its rounded corner).
+    /// One caption button (46 px wide, as tall as the header strip, flush with the window's
+    /// top-right corner).
     ///
     /// It keeps its native hit-test code (`HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`, so Snap
     /// layouts show on the maximise button) but acts on gpui's own click: gpui 0.2.2 forwards
@@ -1941,8 +2086,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .justify_center()
-            .when(close, |d| d.rounded_tr(px(SETTINGS_INSET_RADIUS - 1.)))
-            .text_color(t_.foreground)
+            .text_color(t_.secondary_foreground)
             .font_family(t_.fonts.icons)
             .text_size(px(10.))
             .window_control_area(which.area())
@@ -1971,15 +2115,13 @@ impl SettingsView {
         window.remove_window();
     }
 
-    /// The inset panel's header bar (shadcn `SiteHeader`, 48 px): sidebar
-    /// toggle, a 16 px separator and the page title (16 px medium) on the left — the free part
-    /// moves the window —, the page's actions and the caption buttons on the right.
-    #[allow(clippy::too_many_arguments)]
+    /// The page's header strip (48 px): the sidebar toggle on the left, then free space that
+    /// moves the window, the page's actions and the caption buttons on the right. No title: the
+    /// page opens with its own heading.
     fn render_header_bar(
         &self,
         t_: &Theme,
         lang: Lang,
-        title: String,
         actions: Option<AnyElement>,
         maximized: bool,
         window: &Window,
@@ -1991,34 +2133,11 @@ impl SettingsView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .pl(px(if onboarding { self.content_pad() } else { 12. }))
+            .pl(px(if onboarding { 0. } else { 10. }))
             .when(!onboarding, |d| {
-                d.child(self.sidebar_toggle(t_, lang, window, cx)).child(
-                    div()
-                        .flex_none()
-                        .mx(px(8.))
-                        .w(px(1.))
-                        .h(px(16.))
-                        .bg(t_.border),
-                )
+                d.child(self.sidebar_toggle(t_, lang, window, cx))
             })
-            .child(
-                self.drag_region()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t_.foreground)
-                            .child(title),
-                    ),
-            )
+            .child(self.drag_region().flex_1().min_w(px(0.)).h_full())
             .children(actions.map(|a| {
                 div()
                     .flex_none()
@@ -2033,32 +2152,13 @@ impl SettingsView {
             .child(self.caption_button(t_, Caption::Close, maximized, cx))
     }
 
-    /// Buttons of the current page in the header bar (Statistics: Refresh).
+    /// Buttons of the current page in the header strip (Statistics: Refresh).
     fn header_actions(&self, t_: &Theme, lang: Lang, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.page {
             Page::Analytics => Some(self.stats_refresh_button(t_, lang, cx).into_any_element()),
             _ => None,
         }
     }
-}
-
-/// The lucide "panel-left" icon (16 px box): a rounded frame with a divider at a third.
-fn panel_left_icon(t_: &Theme) -> gpui::Div {
-    div()
-        .relative()
-        .size(px(14.))
-        .rounded(px(3.))
-        .border(px(1.5))
-        .border_color(t_.foreground)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(3.))
-                .w(px(1.5))
-                .bg(t_.foreground),
-        )
 }
 
 impl Render for SettingsView {
@@ -2081,24 +2181,35 @@ impl Render for SettingsView {
             controls::apply_component_theme(&theme, Some(window), cx);
         }
         self.focused_input = self.find_focused_input(window, cx);
+        // Dev capture: scroll once the body has been laid out (it has a scroll range).
+        if let Some(y) = self.dev.scroll {
+            let max = f32::from(self.scroll.max_offset().height);
+            if max > 0.0 {
+                self.dev.scroll = None;
+                self.scroll.set_offset(gpui::point(px(0.), px(-y.min(max))));
+            } else {
+                window.request_animation_frame();
+            }
+        }
         // Narrow flag and sidebar width first: the page layout depends on them.
         self.update_sidebar(window);
         let snap = self.model.read(cx).snapshot.clone();
         let onboarding = self.page == Page::Onboarding;
-        let title = t(lang, page_title(self.page)).to_string();
+        let (title, sub) = self.page_heading(&snap, window, lang);
         let body = self.render_page(&snap, &theme, window, cx);
         let actions = self.header_actions(&theme, lang, cx);
         let storage_error = snap.storage_error.clone();
         let maximized = window.is_maximized();
         let pad = self.content_pad();
 
-        // Page body: optional error alert and the cards (max 1000 px, the statistics dashboard
-        // 1120 px), centred, scrolling under the header bar. It holds the root focus handle
-        // (see `drag_region`).
-        let max_w = if self.page == Page::Analytics {
-            SETTINGS_STATS_MAX_W
-        } else {
-            SETTINGS_CONTENT_MAX_W
+        // Page body: the heading, an optional error and the sections (max 880 px, the
+        // statistics page 1000 px), centred, scrolling under the header strip. It holds the
+        // root focus handle (see `drag_region`).
+        let max_w = match self.page {
+            Page::Analytics => SETTINGS_STATS_MAX_W,
+            // The welcome steps: one narrow column, the heading included.
+            Page::Onboarding => ONBOARDING_MAX_W,
+            _ => SETTINGS_CONTENT_MAX_W,
         };
         let pane = div()
             .id("pane")
@@ -2114,7 +2225,9 @@ impl Render for SettingsView {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p(px(pad))
+                    .px(px(pad))
+                    .pt(px(12.))
+                    .pb(px(48.))
                     .child(
                         div()
                             .w_full()
@@ -2122,38 +2235,24 @@ impl Render for SettingsView {
                             .mx_auto()
                             // Block layout on purpose: as a flex column clamped by its max
                             // width, taffy stretched the children to the unclamped width.
+                            .child(widgets::heading(&theme, title, sub.map(Into::into)).mb(px(32.)))
                             .when_some(storage_error, |d, err| {
-                                d.child(widgets::error_strip(&theme, err).mb(px(16.)))
+                                d.child(widgets::error_strip(&theme, err).mb(px(24.)))
                             })
                             .child(body),
                     ),
             );
-        // The inset panel (shadcn `SidebarInset`, variant "inset"): `background` fill, 12 px
-        // radius, 1 px border, `shadow-sm` in light; 8 px from the window edges (and from the
-        // collapsed rail, see `render_sidebar`).
-        let header = self.render_header_bar(&theme, lang, title, actions, maximized, window, cx);
-        let panel = div()
+        // The page: a flat tone meeting the sidebar at one edge, the header strip on top.
+        let header = self.render_header_bar(&theme, lang, actions, maximized, window, cx);
+        let page = div()
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .pt(px(SETTINGS_INSET_MARGIN))
-            .pr(px(SETTINGS_INSET_MARGIN))
-            .pb(px(SETTINGS_INSET_MARGIN))
-            .when(onboarding, |d| d.pl(px(SETTINGS_INSET_MARGIN)))
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(SETTINGS_INSET_RADIUS))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .when(theme.card_shadow, |d| d.shadow_sm())
-                    .overflow_hidden()
-                    .child(header)
-                    .child(pane),
-            );
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(header)
+            .child(pane);
 
         div()
             .id("settings-root")
@@ -2164,26 +2263,37 @@ impl Render for SettingsView {
             .size_full()
             .relative()
             .flex()
-            .bg(theme.sidebar)
+            .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(FONT))
             .font_family(theme.fonts.text)
             .when(!onboarding, |d| {
                 d.child(self.render_sidebar(&theme, lang, window, cx))
             })
-            .child(panel)
-            // The margin above the panel moves the window too.
-            .child(
-                self.drag_region()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(SETTINGS_INSET_MARGIN)),
-            )
+            .child(page)
             .children(self.render_remove_dialog(&theme, cx))
             // Toasts over everything (top-centre), the dialog included.
             .child(self.toaster.clone())
+    }
+}
+
+impl SettingsView {
+    /// The page heading: a sentence built from the data on Accounts and Analytics, else the
+    /// page's name.
+    fn page_heading(
+        &self,
+        snap: &codenotch_core::Snapshot,
+        window: &Window,
+        lang: Lang,
+    ) -> (String, Option<String>) {
+        match self.page {
+            Page::Accounts => {
+                let h = logic::accounts_heading(lang, &self.edited, &snap.accounts, snap.now);
+                (h.title, h.detail)
+            }
+            Page::Analytics => self.analytics_heading(snap, window, lang),
+            page => (t(lang, page_title(page)).to_string(), None),
+        }
     }
 }
 
@@ -2242,7 +2352,20 @@ mod tests {
                 sidebar: Some(true),
                 toasts: None,
                 confirm_remove: None,
+                lang: None,
+                page: None,
+                scroll: None,
             }
+        );
+        let d = DevUi::parse("lang=fr,page=onboarding,scroll=640");
+        assert_eq!(
+            (d.lang, d.page, d.scroll),
+            (Some(Lang::Fr), Some(Page::Onboarding), Some(640.0))
+        );
+        assert_eq!(DevUi::parse("page=teams").page, Some(Page::Teams));
+        assert_eq!(
+            DevUi::parse("lang=de,page=nope,scroll=-3"),
+            DevUi::default()
         );
         assert_eq!(DevUi::parse("sidebar=expanded").sidebar, Some(false));
         assert_eq!(DevUi::parse("sidebar=what").sidebar, None);
@@ -2273,8 +2396,8 @@ mod tests {
         assert!(
             (sidebar_progress((SIDEBAR_OPEN_W + SIDEBAR_RAIL_OUTER_W) / 2.0) - 0.5).abs() < 1e-6
         );
-        // The rail is 48 px plus the inset margin before the panel.
-        assert_eq!(SIDEBAR_RAIL_OUTER_W, 56.0);
+        // The rail is the whole collapsed sidebar: no inset margin before the page.
+        assert_eq!(SIDEBAR_RAIL_OUTER_W, SETTINGS_SIDEBAR_RAIL_W);
     }
 
     #[test]

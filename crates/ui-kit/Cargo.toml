@@ -21,3 +21,6 @@ log.workspace = true
 
 # Crate-local dependencies go below this line.
 
+[dev-dependencies]
+# Parses the bundled icons and provider marks in tests (the same version GPUI renders with).
+usvg = { version = "0.45", default-features = false }

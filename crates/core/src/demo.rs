@@ -332,6 +332,7 @@ impl Snapshot {
             manual: false,
         };
         snap.update_checked_at = Some(now - 3600);
+        snap.update_version = Some("0.1.1".into());
         snap.analytics = Some(demo_analytics(now));
         demo_forecasts(&mut snap, now);
         snap

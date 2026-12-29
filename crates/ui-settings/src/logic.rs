@@ -888,16 +888,23 @@ pub enum Tone {
     Error,
 }
 
-/// One row of the Accounts page.
+/// One row of the Accounts page: the name column (name, plan, identity), the usage column (a
+/// meter and the line under it, or one plain sentence) and the controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountRow {
     pub id: String,
     pub provider: ProviderKind,
     pub name: String,
     pub letters: &'static str,
-    /// "someone@example.com · Max".
-    pub subtitle: Option<String>,
-    pub status: String,
+    /// Plan shown beside the name ("Max", "Pro").
+    pub plan: Option<String>,
+    /// Sign-in identity, shown once under the name; `None` when the name already contains it.
+    pub identity: Option<String>,
+    /// The headline window as a meter; `None` without a percentage (no-limit windows, signed
+    /// out, turned off, no reading yet).
+    pub meter: Option<Meter>,
+    /// The line under the meter (forecast or reset), or the row's one sentence without a meter.
+    pub note: String,
     pub tone: Tone,
     pub enabled: bool,
     pub visible: bool,
@@ -906,6 +913,131 @@ pub struct AccountRow {
     pub refreshing: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
+}
+
+/// A usage meter of an account row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Meter {
+    /// Percent used (colour source, whatever the display mode).
+    pub used: f64,
+    /// Filled share of the track: what is used, or what is left in remaining mode.
+    pub fraction: f32,
+    /// "89% used" / "11% left" (the app's used / remaining setting).
+    pub figure: String,
+    /// The window's name ("Weekly limit").
+    pub label: String,
+}
+
+/// Upper-case the first letter (a lower-case fragment used as a sentence).
+pub fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The identity worth showing under `name`: none when empty or already part of the name.
+pub fn identity_beside(name: &str, identity: Option<&str>) -> Option<String> {
+    let id = identity.map(str::trim).filter(|s| !s.is_empty())?;
+    (!name.to_lowercase().contains(&id.to_lowercase())).then(|| id.to_string())
+}
+
+/// Meter, line under it and its tone for one account (see [`AccountRow`]).
+pub fn usage_of<Tz: chrono::TimeZone>(
+    lang: Lang,
+    view: Option<&AccountView>,
+    enabled: bool,
+    settings: &Settings,
+    now: i64,
+    tz: &Tz,
+    clock24: bool,
+) -> (Option<Meter>, String, Tone) {
+    let (status, tone) = status_line(lang, view, enabled, settings.show_remaining, now);
+    let reading = view.and_then(|v| v.reading.as_ref());
+    let Some(reading) = reading.filter(|r| enabled && r.shows_figures()) else {
+        // Turned off, no reading, signed out, not installed, error…: one plain sentence.
+        let note = match reading {
+            Some(r) if enabled && r.status == ReadingStatus::SignedOut => format!(
+                "{}. {}",
+                sentence_case(t(lang, "not signed in")),
+                t(lang, r.provider.sign_in_hint())
+            ),
+            _ => sentence_case(&status),
+        };
+        return (None, note, tone);
+    };
+    let headline = reading.headline();
+    let label = headline
+        .map(|w| codenotch_core::i18n::tr_label(lang, &w.label_key).to_string())
+        .unwrap_or_default();
+    let meter = headline.and_then(|w| {
+        let used = w.used_percent.filter(|_| w.count.is_none())?;
+        let used = used.clamp(0.0, 100.0);
+        let shown = if settings.show_remaining {
+            100.0 - used
+        } else {
+            used
+        };
+        let p = format::percent(Some(shown))
+            .trim_end_matches('%')
+            .to_string();
+        let key = if settings.show_remaining {
+            "{p}% left"
+        } else {
+            "{p}% used"
+        };
+        Some(Meter {
+            used,
+            fraction: (shown / 100.0) as f32,
+            figure: tf(lang, key, &[("p", &p)]),
+            label: label.clone(),
+        })
+    });
+    if matches!(
+        reading.status,
+        ReadingStatus::Error | ReadingStatus::RateLimited { .. }
+    ) {
+        // Not reachable / rate limited: the last figures stay, the line says why they are old.
+        return (meter, sentence_case(&status), tone);
+    }
+    if reading.is_stale(now) {
+        return (
+            meter,
+            sentence_case(t(lang, "last reading is old")),
+            Tone::Warn,
+        );
+    }
+    if meter.is_none() {
+        // A count or a window without a published limit: say what is known, no fake meter.
+        let what = headline.map(|w| match (w.count, w.detail.as_deref()) {
+            (Some(n), _) => format!("{label}: ~{n}"),
+            (None, Some(d)) if !d.trim().is_empty() => format!("{label}, {d}"),
+            _ => label.clone(),
+        });
+        return (
+            None,
+            what.unwrap_or_else(|| t(lang, "nothing to report").to_string()),
+            Tone::Normal,
+        );
+    }
+    // Under the meter: when a limit runs out before its reset (forecast), else the reset.
+    let any_runs_out = reading.windows.iter().any(|w| {
+        w.used_percent.is_some_and(|u| u < 100.0) && w.forecast.is_some_and(|f| f.runs_out())
+    });
+    let runs_out = (settings.show_forecast && any_runs_out)
+        .then(|| view.and_then(|v| forecast_suffix(lang, v, now, tz, clock24)))
+        .flatten();
+    let (note, tone) = match runs_out {
+        Some(f) => (sentence_case(&f), Tone::Warn),
+        None => (
+            headline
+                .and_then(|w| format::reset_card(lang, w.resets_at, now, tz, clock24))
+                .unwrap_or_default(),
+            Tone::Normal,
+        ),
+    };
+    (meter, note, tone)
 }
 
 /// Status line for one account (reference wording).
@@ -1037,6 +1169,25 @@ pub fn account_rows(
     views: &[AccountView],
     now: i64,
 ) -> Vec<AccountRow> {
+    account_rows_tz(
+        lang,
+        config,
+        views,
+        now,
+        &chrono::Local,
+        format::default_clock24(lang),
+    )
+}
+
+/// [`account_rows`] with an explicit time zone and clock style (tests).
+pub fn account_rows_tz<Tz: chrono::TimeZone>(
+    lang: Lang,
+    config: &Config,
+    views: &[AccountView],
+    now: i64,
+    tz: &Tz,
+    clock24: bool,
+) -> Vec<AccountRow> {
     let order = config.settings.effective_provider_order();
     let rank = |k: &ProviderKind| order.iter().position(|o| o == k).unwrap_or(usize::MAX);
     let mut accounts: Vec<&Account> = config.accounts.iter().collect();
@@ -1048,26 +1199,21 @@ pub fn account_rows(
         .map(|(index, a)| {
             let view = views.iter().find(|v| v.account.id == a.id);
             let reading = view.and_then(|v| v.reading.as_ref());
-            let subtitle = {
-                let parts: Vec<String> = reading
-                    .map(|r| {
-                        [r.identity.clone(), r.plan.clone()]
-                            .into_iter()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (!parts.is_empty()).then(|| parts.join(" · "))
-            };
-            let (status, tone) = status_line_full(lang, view, a.enabled, &config.settings, now);
+            let plan = reading
+                .and_then(|r| r.plan.clone())
+                .filter(|p| !p.trim().is_empty());
+            let identity = identity_beside(&a.name, reading.and_then(|r| r.identity.as_deref()));
+            let (meter, note, tone) =
+                usage_of(lang, view, a.enabled, &config.settings, now, tz, clock24);
             AccountRow {
                 id: a.id.clone(),
                 provider: a.provider.clone(),
                 name: a.name.clone(),
                 letters: a.provider.glyph_letters(),
-                subtitle,
-                status,
+                plan,
+                identity,
+                meter,
+                note,
                 tone,
                 enabled: a.enabled,
                 visible: !config.settings.hidden_accounts.contains(&a.id),
@@ -1080,6 +1226,140 @@ pub fn account_rows(
             }
         })
         .collect()
+}
+
+/// The Accounts page heading: a sentence from the data, and at most one supporting line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+/// The Accounts heading for now, local time (see [`accounts_heading_tz`]).
+pub fn accounts_heading(lang: Lang, config: &Config, views: &[AccountView], now: i64) -> Heading {
+    accounts_heading_tz(
+        lang,
+        config,
+        views,
+        now,
+        &chrono::Local,
+        format::default_clock24(lang),
+    )
+}
+
+/// The Accounts heading: "Cursor has reached its limit" (and when it resets) for an enabled
+/// account already at 100 %; else "Codex runs out around 11:07 PM" for the enabled account
+/// whose limit runs out first before its reset (the supporting line says how long it stays out, or how
+/// many other accounts run out too); "No account runs out before its reset" when forecasts
+/// exist and none does; plain "Accounts" with no readings, no forecast, or the forecast turned
+/// off.
+pub fn accounts_heading_tz<Tz: chrono::TimeZone>(
+    lang: Lang,
+    config: &Config,
+    views: &[AccountView],
+    now: i64,
+    tz: &Tz,
+    clock24: bool,
+) -> Heading {
+    let plain = Heading {
+        title: t(lang, "Accounts").to_string(),
+        detail: None,
+    };
+    // An account already at its limit wins over any forecast (notch order when several).
+    let reached = config.accounts.iter().filter(|a| a.enabled).find_map(|a| {
+        let r = views
+            .iter()
+            .find(|v| v.account.id == a.id)?
+            .reading
+            .as_ref()
+            .filter(|r| r.shows_figures())?;
+        let full: Vec<_> = r
+            .windows
+            .iter()
+            .filter(|w| w.count.is_none() && w.used_percent.is_some_and(|u| u >= 100.0))
+            .collect();
+        (!full.is_empty()).then(|| (a, full.iter().filter_map(|w| w.resets_at).max()))
+    });
+    if let Some((a, resets_at)) = reached {
+        return Heading {
+            title: tf(
+                lang,
+                "{name} has reached its limit",
+                &[("name", a.name.trim())],
+            ),
+            detail: resets_at.filter(|at| *at > now).map(|at| {
+                tf(
+                    lang,
+                    "It resets {when}.",
+                    &[("when", &format::moment(lang, at, now, tz, clock24, false))],
+                )
+            }),
+        };
+    }
+    if !config.settings.show_forecast {
+        return plain;
+    }
+    let windows = || {
+        config
+            .accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| {
+                let r = views
+                    .iter()
+                    .find(|v| v.account.id == a.id)?
+                    .reading
+                    .as_ref()
+                    .filter(|r| r.shows_figures())?;
+                Some((a, r))
+            })
+            .flat_map(|(a, r)| r.windows.iter().map(move |w| (a, w)))
+            .filter(|(_, w)| w.count.is_none() && w.used_percent.is_some_and(|u| u < 100.0))
+    };
+    if !windows().any(|(_, w)| w.forecast.is_some()) {
+        return plain;
+    }
+    // First moment each account runs out (its earliest window), soonest first.
+    let mut outs: Vec<(&Account, i64, i64)> = Vec::new();
+    for (a, w) in windows() {
+        let Some(f) = w.forecast.filter(|f| f.runs_out()) else {
+            continue;
+        };
+        let Some(at) = f.exhaust_at else { continue };
+        match outs.iter_mut().find(|(b, _, _)| b.id == a.id) {
+            Some(slot) if at < slot.1 => *slot = (a, at, f.resets_at),
+            Some(_) => {}
+            None => outs.push((a, at, f.resets_at)),
+        }
+    }
+    outs.sort_by_key(|(_, at, _)| *at);
+    let Some(&(first, at, resets_at)) = outs.first() else {
+        return Heading {
+            title: t(lang, "No account runs out before its reset").to_string(),
+            detail: None,
+        };
+    };
+    let when = format::moment(lang, at, now, tz, clock24, true);
+    let title = tf(
+        lang,
+        "{name} runs out {when}",
+        &[("name", first.name.trim()), ("when", &when)],
+    );
+    let others = outs.len() - 1;
+    let detail = match others {
+        0 => Some(tf(
+            lang,
+            "Then {d} without quota until it resets.",
+            &[("d", &format::duration(lang, resets_at - at.max(now)))],
+        )),
+        1 => Some(t(lang, "One other account also runs out before its reset.").to_string()),
+        n => Some(tf(
+            lang,
+            "{n} other accounts also run out before their reset.",
+            &[("n", &n.to_string())],
+        )),
+    };
+    Heading { title, detail }
 }
 
 /// Accounts worth showing in onboarding: everything except "not installed".
@@ -1098,6 +1378,9 @@ pub fn discovered_accounts(views: &[AccountView]) -> Vec<&AccountView> {
 // ---------------------------------------------------------------------------------------------
 // Update line
 // ---------------------------------------------------------------------------------------------
+
+/// The update row's and button's text after a hot-reload session's dry-run install.
+pub const DEV_DOWNLOADED: &str = "Downloaded, not installed (dev mode)";
 
 /// What the update button does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1162,6 +1445,10 @@ pub fn update_line(
             UpdateAction::Install,
         ),
         UpdateState::Installing { .. } => (t(lang, "Installing…").to_string(), UpdateAction::Busy),
+        UpdateState::DevDownloaded { .. } => (
+            with_check(t(lang, DEV_DOWNLOADED).to_string()),
+            UpdateAction::Install,
+        ),
         UpdateState::Failed { message, .. } => (
             with_check(tf(
                 lang,
@@ -1171,6 +1458,69 @@ pub fn update_line(
             UpdateAction::Check,
         ),
     }
+}
+
+/// The settings sidebar's update button, above "Quit CodeNotch".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateButton {
+    /// First line: "Update", or what runs.
+    pub title: String,
+    /// Second line: the version and where it stands, or the download percent.
+    pub detail: String,
+    /// Download progress 0..=100, drawn as a fill inside the button.
+    pub progress: Option<u8>,
+    /// A download or install runs: shown, not clickable, not a tab stop.
+    pub busy: bool,
+}
+
+/// The update button for the updater `state` and `version` (`Snapshot::update_version`: the
+/// newer version on offer, kept through a re-check or a failure that `state` forgets). Hidden
+/// (`None`) without a version, or once up to date.
+pub fn update_button(
+    lang: Lang,
+    state: &UpdateState,
+    version: Option<&str>,
+) -> Option<UpdateButton> {
+    let version = version?;
+    let idle = |detail: String| UpdateButton {
+        title: t(lang, "Update").to_string(),
+        detail,
+        progress: None,
+        busy: false,
+    };
+    Some(match state {
+        UpdateState::UpToDate { .. } => return None,
+        UpdateState::Downloading { progress, .. } => UpdateButton {
+            title: t(lang, "Downloading…").to_string(),
+            detail: tf(lang, "{n}%", &[("n", &progress.to_string())]),
+            progress: Some((*progress).min(100)),
+            busy: true,
+        },
+        UpdateState::Installing { version } => UpdateButton {
+            title: t(lang, "Restarting…").to_string(),
+            detail: tf(lang, "Version {v}", &[("v", version)]),
+            progress: None,
+            busy: true,
+        },
+        UpdateState::Ready { version, .. } => {
+            idle(tf(lang, "Version {v} ready to install", &[("v", version)]))
+        }
+        // Hot reload: the dry run of an install finished; another click runs it again.
+        UpdateState::DevDownloaded { .. } => idle(t(lang, DEV_DOWNLOADED).to_string()),
+        // Available, and the states that lost the version (a re-check, a failure): still on
+        // offer.
+        UpdateState::Available { version, .. } => {
+            idle(tf(lang, "Version {v} available", &[("v", version)]))
+        }
+        UpdateState::Idle | UpdateState::Checking { .. } | UpdateState::Failed { .. } => {
+            idle(tf(lang, "Version {v} available", &[("v", version)]))
+        }
+    })
+}
+
+/// The update button's tooltip on the collapsed rail: both lines, " · " between them.
+pub fn update_button_tip(b: &UpdateButton) -> String {
+    format!("{} · {}", b.title, b.detail)
 }
 
 /// Validate the Teams server address: empty (the official server), `https://host[:port]`, or
@@ -1448,6 +1798,40 @@ pub struct Comparison {
     pub unpriced_tokens: u64,
 }
 
+/// Providers whose usage is read from logs kept on this PC (Claude Code transcripts, Codex
+/// rollouts — the CLIs `codenotch-analytics` indexes): the only ones with an API-equivalent
+/// cost, so the only plans ever compared. Cursor, Grok, Copilot … keep no such log.
+pub fn keeps_usage_log(provider: &ProviderKind) -> bool {
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+}
+
+/// Monthly price (EUR) of every plan line of `provider` together (each line × its accounts),
+/// and whether part of it is a built-in list price. `None` when no line has a price that
+/// counts (all left out with 0, or unknown).
+fn provider_month(
+    config: &Config,
+    plans: &[PlanLine],
+    provider: &ProviderKind,
+) -> (Option<f64>, bool) {
+    let prices: Vec<PlanPrice> = plans
+        .iter()
+        .filter(|l| l.provider == *provider)
+        .map(
+            |l| match resolve_plan_price(&config.settings, &l.provider, l.plan.as_deref()) {
+                PlanPrice::User(v) => PlanPrice::User(v * l.accounts as f64),
+                PlanPrice::List(v) => PlanPrice::List(v * l.accounts as f64),
+                other => other,
+            },
+        )
+        .filter(|price| price.eur().is_some())
+        .collect();
+    let list_price = prices
+        .iter()
+        .any(|price| matches!(price, PlanPrice::List(_)));
+    let month = (!prices.is_empty()).then(|| prices.iter().filter_map(|p| p.eur()).sum::<f64>());
+    (month, list_price)
+}
+
 /// Per-provider comparison. `days` = analytics period.
 pub fn comparisons(
     summary: &AnalyticsSummary,
@@ -1464,38 +1848,121 @@ pub fn comparisons(
             // Only a provider with usage data (Claude Code / Codex transcripts) has an
             // API-equivalent cost: the plans of the others (Cursor, Grok, Copilot …) are never
             // weighed against it — each line only takes the plans of its own provider.
-            let has_usage = p.tokens.total() > 0 || p.cost_usd > 0.0;
-            let prices: Vec<PlanPrice> = plans
-                .iter()
-                .filter(|l| has_usage && l.provider == p.provider)
-                .map(|l| {
-                    match resolve_plan_price(&config.settings, &l.provider, l.plan.as_deref()) {
-                        PlanPrice::User(v) => PlanPrice::User(v * l.accounts as f64),
-                        PlanPrice::List(v) => PlanPrice::List(v * l.accounts as f64),
-                        other => other,
-                    }
-                })
-                .filter(|price| price.eur().is_some())
-                .collect();
-            let list_price = prices
-                .iter()
-                .any(|price| matches!(price, PlanPrice::List(_)));
-            let plan_eur = (!prices.is_empty()).then(|| {
-                prices.iter().filter_map(|price| price.eur()).sum::<f64>() * days
-                    / codenotch_core::DAYS_PER_MONTH
-            });
+            let has_usage =
+                keeps_usage_log(&p.provider) && (p.tokens.total() > 0 || p.cost_usd > 0.0);
+            let (month, list_price) = if has_usage {
+                provider_month(config, &plans, &p.provider)
+            } else {
+                (None, false)
+            };
             Comparison {
                 provider: p.provider.clone(),
                 tokens: p.tokens.total(),
                 sessions: p.sessions,
                 api_usd: p.cost_usd,
                 api_eur: p.cost_usd * fx,
-                plan_eur,
+                plan_eur: month.map(|m| m * days / codenotch_core::DAYS_PER_MONTH),
                 list_price,
                 unpriced_tokens: p.unpriced_tokens,
             }
         })
         .collect()
+}
+
+/// What one provider's plans gave over the analytics period: the API-equivalent cost of its
+/// use against the plan price for the same days, both in EUR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanOutcome {
+    /// API-equivalent cost of the period (priced tokens only).
+    pub used_eur: f64,
+    /// Plan price over the period; `None` when no plan line has a price that counts.
+    pub paid_eur: Option<f64>,
+    /// Some tokens have no price: `used_eur` and the ratio are lower bounds ("≥").
+    pub lower_bound: bool,
+    /// Part of `paid_eur` is a built-in list price, an estimate ("≈").
+    pub list_price: bool,
+}
+
+impl PlanOutcome {
+    /// Used / paid ("×N"), when a price counts.
+    pub fn ratio(&self) -> Option<f64> {
+        self.paid_eur
+            .filter(|p| *p > 0.0 && p.is_finite())
+            .map(|p| (self.used_eur / p).max(0.0))
+    }
+    /// Filled share of the meter whose track is the plan price: min(used / paid, 1).
+    pub fn fill(&self) -> f32 {
+        self.ratio().map_or(0.0, |r| r.clamp(0.0, 1.0) as f32)
+    }
+    /// The use reached the plan price (the meter turns green).
+    pub fn pays_off(&self) -> bool {
+        self.ratio().is_some_and(|r| r >= 1.0)
+    }
+}
+
+/// One provider of the "Plans" section: its outcome once, and the price field of each of its
+/// plan lines (several when its accounts are on different plans; usage is never split
+/// between plans).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanGroup {
+    pub provider: ProviderKind,
+    pub lines: Vec<PlanLine>,
+    /// `None` before there are figures.
+    pub outcome: Option<PlanOutcome>,
+}
+
+/// The "Plans" section: the comparable providers, and the providers of the other plan lines
+/// (no usage log on this PC, never compared; their saved prices stay in the config).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlansModel {
+    pub groups: Vec<PlanGroup>,
+    pub uncompared: Vec<ProviderKind>,
+}
+
+/// Build the "Plans" section. `summary`: the figures of the period (`None` while there are
+/// none). It follows the period only: every comparable provider is listed whatever the page's
+/// provider / model filter.
+pub fn plans_model(
+    summary: Option<&AnalyticsSummary>,
+    config: &Config,
+    views: &[AccountView],
+) -> PlansModel {
+    let fx = fx_rate(&config.settings);
+    let lines = plan_lines(config, views);
+    let mut model = PlansModel::default();
+    for line in &lines {
+        if !keeps_usage_log(&line.provider) {
+            if !model.uncompared.contains(&line.provider) {
+                model.uncompared.push(line.provider.clone());
+            }
+            continue;
+        }
+        if let Some(g) = model
+            .groups
+            .iter_mut()
+            .find(|g| g.provider == line.provider)
+        {
+            g.lines.push(line.clone());
+            continue;
+        }
+        let outcome = summary.map(|s| {
+            let usage = s.per_provider.iter().find(|p| p.provider == line.provider);
+            let (month, list_price) = provider_month(config, &lines, &line.provider);
+            let days = f64::from(s.days.max(1));
+            PlanOutcome {
+                used_eur: usage.map_or(0.0, |u| u.cost_usd * fx),
+                paid_eur: month.map(|m| m * days / codenotch_core::DAYS_PER_MONTH),
+                lower_bound: usage.is_some_and(|u| u.unpriced_tokens > 0),
+                list_price,
+            }
+        });
+        model.groups.push(PlanGroup {
+            provider: line.provider.clone(),
+            lines: vec![line.clone()],
+            outcome,
+        });
+    }
+    model
 }
 
 /// Analytics page state.
@@ -1525,6 +1992,57 @@ pub fn analytics_state(
         Some(s) if s.total_tokens.total() == 0 && s.per_day.is_empty() => AnalyticsState::Empty,
         Some(_) => AnalyticsState::Ready,
     }
+}
+
+/// What the statistics page shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnalyticsView {
+    /// The figures; `refreshing`: a refresh runs, they are the previous ones (dimmed).
+    Figures { refreshing: bool },
+    /// A refresh runs and there is nothing to show yet.
+    Reading,
+    /// The last run failed and there is nothing to show (error and a Retry).
+    Failed(String),
+    /// A summary without any usage in its period.
+    Empty { days: u32 },
+    /// Nothing computed (or a summary without the detailed tables) and no request pending.
+    Idle,
+}
+
+/// The summary has figures to draw (the detailed tables included).
+fn has_figures(s: &AnalyticsSummary) -> bool {
+    analytics_state(Some(s), None) == AnalyticsState::Ready && !s.detail.facts.is_empty()
+}
+
+/// What the page shows for `summary` and a pending request (see [`analytics_state`]): figures
+/// already there stay while a refresh runs.
+pub fn analytics_view(
+    summary: Option<&AnalyticsSummary>,
+    requested_at: Option<i64>,
+) -> AnalyticsView {
+    let loading = analytics_state(summary, requested_at) == AnalyticsState::Loading;
+    match summary {
+        Some(s) if has_figures(s) => AnalyticsView::Figures {
+            refreshing: loading,
+        },
+        _ if loading => AnalyticsView::Reading,
+        Some(s) if s.error.is_some() => AnalyticsView::Failed(s.error.clone().unwrap_or_default()),
+        Some(s) if analytics_state(Some(s), None) == AnalyticsState::Empty => {
+            AnalyticsView::Empty { days: s.days }
+        }
+        _ => AnalyticsView::Idle,
+    }
+}
+
+/// Whether opening the page should ask the engine for a run by itself: nothing to show, no
+/// request pending and none asked automatically yet by this window (`already`), so an engine
+/// that is off, answers nothing or fails is never asked again in a loop.
+pub fn should_auto_refresh(
+    summary: Option<&AnalyticsSummary>,
+    requested_at: Option<i64>,
+    already: bool,
+) -> bool {
+    !already && requested_at.is_none() && analytics_view(summary, None) == AnalyticsView::Idle
 }
 
 /// How an analytics refresh ended, once the summary changed: `Ok(message key)` or
@@ -2074,7 +2592,15 @@ mod tests {
     #[test]
     fn account_rows_from_demo() {
         let snap = Snapshot::demo_at(1_800_000_000);
-        let rows = account_rows(Lang::En, &snap.config, &snap.accounts, snap.now);
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let rows = account_rows_tz(
+            Lang::En,
+            &snap.config,
+            &snap.accounts,
+            snap.now,
+            &utc,
+            false,
+        );
         assert_eq!(rows.len(), snap.config.accounts.len());
         assert_eq!(rows[0].provider, ProviderKind::Claude);
         assert!(!rows[0].can_move_up && rows.last().is_some_and(|r| !r.can_move_down));
@@ -2082,25 +2608,284 @@ mod tests {
             .iter()
             .find(|r| r.provider == ProviderKind::Grok)
             .unwrap();
-        assert!(grok.signed_out);
-        assert!(grok.status.starts_with("not signed in"));
+        assert!(grok.signed_out && grok.meter.is_none());
+        assert_eq!(grok.note, "Not signed in. Run grok login to see usage.");
         assert_eq!(grok.tone, Tone::Warn);
         let custom = rows
             .iter()
             .find(|r| r.provider == ProviderKind::Custom)
             .unwrap();
         assert!(custom.removable);
+        // Claude: plan beside the name, identity once, a real meter, the forecast under it.
         let claude = &rows[0];
-        assert!(claude
-            .subtitle
-            .as_deref()
-            .is_some_and(|s| s.contains("Max")));
-        let fr = account_rows(Lang::Fr, &snap.config, &snap.accounts, snap.now);
+        assert_eq!(claude.plan.as_deref(), Some("Max"));
+        assert_eq!(claude.identity.as_deref(), Some("someone@example.com"));
+        let meter = claude.meter.as_ref().unwrap();
+        assert_eq!(
+            (meter.figure.as_str(), meter.label.as_str()),
+            ("61% used", "Current session")
+        );
+        assert!((meter.fraction - 0.61).abs() < 1e-6);
+        assert!(claude.note.starts_with("Runs out "), "{}", claude.note);
+        assert_eq!(claude.tone, Tone::Warn);
+        let fr = account_rows_tz(Lang::Fr, &snap.config, &snap.accounts, snap.now, &utc, true);
         let grok_fr = fr
             .iter()
             .find(|r| r.provider == ProviderKind::Grok)
             .unwrap();
-        assert!(grok_fr.status.starts_with("non connecté"));
+        assert!(grok_fr.note.starts_with("Non connecté"), "{}", grok_fr.note);
+        assert_eq!(fr[0].meter.as_ref().unwrap().figure, "61 % utilisés");
+    }
+
+    #[test]
+    fn account_rows_follow_the_remaining_setting_and_recede_when_off() {
+        let mut snap = Snapshot::demo_at(1_800_000_000);
+        snap.config.settings.show_remaining = true;
+        snap.config.settings.show_forecast = false;
+        snap.config.accounts[0].enabled = false;
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let rows = account_rows_tz(
+            Lang::En,
+            &snap.config,
+            &snap.accounts,
+            snap.now,
+            &utc,
+            false,
+        );
+        // Turned off: no meter, one plain sentence.
+        assert!(rows[0].meter.is_none());
+        assert_eq!(rows[0].note, "Turned off");
+        // Remaining mode: the figure and the fill count what is left; no forecast, the reset.
+        let work = rows
+            .iter()
+            .find(|r| r.id == codenotch_core::demo::ids::CLAUDE_WORK)
+            .unwrap();
+        let m = work.meter.as_ref().unwrap();
+        assert_eq!(m.figure, "12% left");
+        assert!((m.fraction - 0.12).abs() < 1e-6 && (m.used - 88.0).abs() < 1e-9);
+        assert_eq!(work.note, "Resets in 40 min");
+        assert_eq!(work.tone, Tone::Normal);
+        // A stale reading keeps its meter and says so.
+        let codex = rows
+            .iter()
+            .find(|r| r.provider == ProviderKind::Codex)
+            .unwrap();
+        assert!(codex.meter.is_some());
+        assert_eq!(
+            (codex.note.as_str(), codex.tone),
+            ("Last reading is old", Tone::Warn)
+        );
+    }
+
+    #[test]
+    fn identity_is_shown_once() {
+        assert_eq!(
+            identity_beside("Claude", Some("a@example.com")).as_deref(),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            identity_beside("Claude A@Example.com", Some("a@example.com")),
+            None
+        );
+        assert_eq!(identity_beside("Claude", Some("  ")), None);
+        assert_eq!(identity_beside("Claude", None), None);
+        assert_eq!(sentence_case("épuisé vers 09:12"), "Épuisé vers 09:12");
+        assert_eq!(sentence_case(""), "");
+    }
+
+    /// A snapshot with forecasts placed by hand: `outs` = (account id, minutes from now to the
+    /// moment it runs out, minutes to its reset).
+    fn heading_snapshot(outs: &[(&str, i64, i64)]) -> Snapshot {
+        use codenotch_core::forecast::{Basis, Confidence, Forecast};
+        let now = 1_800_000_000; // 08:00 UTC
+        let mut snap = Snapshot::demo_at(now);
+        snap.config.settings.show_forecast = true;
+        for v in snap.accounts.iter_mut() {
+            let id = v.account.id.clone();
+            let Some(r) = v.reading.as_mut() else {
+                continue;
+            };
+            for w in r.windows.iter_mut() {
+                let resets_at = w.resets_at.unwrap_or(now + 3600);
+                // Default: fits before the reset.
+                w.forecast = w.used_percent.map(|_| Forecast {
+                    exhaust_at: None,
+                    at_reset_percent: 70.0,
+                    resets_at,
+                    confidence: Confidence::Medium,
+                    basis: Basis::Trajectory,
+                    computed_at: now,
+                });
+            }
+            if let Some((_, out, reset)) = outs.iter().find(|(a, _, _)| *a == id) {
+                if let Some(w) = r
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.used_percent.is_some_and(|u| u < 100.0) && w.count.is_none())
+                {
+                    w.forecast = Some(Forecast {
+                        exhaust_at: Some(now + out * 60),
+                        at_reset_percent: 130.0,
+                        resets_at: now + reset * 60,
+                        confidence: Confidence::Medium,
+                        basis: Basis::Trajectory,
+                        computed_at: now,
+                    });
+                }
+            }
+        }
+        snap
+    }
+
+    fn heading_of(snap: &Snapshot, lang: Lang, clock24: bool) -> Heading {
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        accounts_heading_tz(lang, &snap.config, &snap.accounts, snap.now, &utc, clock24)
+    }
+
+    #[test]
+    fn heading_names_the_first_account_to_run_out() {
+        use codenotch_core::demo::ids;
+        // One account: 15:07 today, resets 3 h 30 min later.
+        let snap = heading_snapshot(&[(ids::CODEX, 7 * 60 + 7, 10 * 60 + 37)]);
+        // The demo's Codex reading is stale (40 min old) but still shows figures.
+        let h = heading_of(&snap, Lang::En, false);
+        assert_eq!(h.title, "Codex runs out around 3:07 PM");
+        assert_eq!(
+            h.detail.as_deref(),
+            Some("Then 3 h 30 min without quota until it resets.")
+        );
+        let h = heading_of(&snap, Lang::Fr, true);
+        assert_eq!(h.title, "Codex sera épuisé vers 15:07");
+        assert_eq!(
+            h.detail.as_deref(),
+            Some("Puis 3 h 30 min sans quota jusqu'à la réinitialisation.")
+        );
+    }
+
+    #[test]
+    fn heading_with_several_accounts_running_out() {
+        use codenotch_core::demo::ids;
+        let snap = heading_snapshot(&[
+            (ids::CODEX, 300, 600),
+            (ids::CLAUDE, 45, 120),
+            (ids::CLAUDE_WORK, 90, 200),
+        ]);
+        let h = heading_of(&snap, Lang::En, false);
+        assert_eq!(h.title, "Claude · perso runs out in ~45 min");
+        assert_eq!(
+            h.detail.as_deref(),
+            Some("2 other accounts also run out before their reset.")
+        );
+        let h = heading_of(&snap, Lang::Fr, true);
+        assert_eq!(h.title, "Claude · perso sera épuisé dans ~45 min");
+        assert_eq!(
+            h.detail.as_deref(),
+            Some("2 autres comptes seront aussi épuisés avant leur réinitialisation.")
+        );
+        let two = heading_snapshot(&[(ids::CODEX, 300, 600), (ids::CLAUDE, 45, 120)]);
+        assert_eq!(
+            heading_of(&two, Lang::En, false).detail.as_deref(),
+            Some("One other account also runs out before its reset.")
+        );
+        assert_eq!(
+            heading_of(&two, Lang::Fr, true).detail.as_deref(),
+            Some("Un autre compte sera aussi épuisé avant sa réinitialisation.")
+        );
+        // A turned-off account never makes the heading.
+        let mut off = two.clone();
+        if let Some(a) = off.config.accounts.iter_mut().find(|a| a.id == ids::CLAUDE) {
+            a.enabled = false;
+        }
+        assert_eq!(
+            heading_of(&off, Lang::En, false).title,
+            "Codex runs out around 1:00 PM"
+        );
+    }
+
+    #[test]
+    fn heading_puts_a_reached_limit_before_any_forecast() {
+        use codenotch_core::demo::ids;
+        let mut snap = heading_snapshot(&[(ids::CLAUDE, 45, 120)]);
+        let now = snap.now;
+        let cursor = snap
+            .accounts
+            .iter_mut()
+            .find(|v| v.account.id == ids::CURSOR)
+            .and_then(|v| v.reading.as_mut())
+            .unwrap();
+        cursor.windows[0].used_percent = Some(100.0);
+        cursor.windows[0].resets_at = Some(now + 7 * 3600 + 20 * 60); // 15:20 UTC
+        let h = heading_of(&snap, Lang::En, false);
+        assert_eq!(h.title, "Cursor has reached its limit");
+        assert_eq!(h.detail.as_deref(), Some("It resets at 3:20 PM."));
+        let h = heading_of(&snap, Lang::Fr, true);
+        assert_eq!(h.title, "Cursor a atteint sa limite");
+        assert_eq!(h.detail.as_deref(), Some("Réinitialisation à 15:20."));
+        // Unknown reset: no supporting line. Not a forecast: shown with the forecast off too.
+        let mut unknown = snap.clone();
+        if let Some(r) = unknown
+            .accounts
+            .iter_mut()
+            .find(|v| v.account.id == ids::CURSOR)
+            .and_then(|v| v.reading.as_mut())
+        {
+            r.windows[0].resets_at = None;
+        }
+        unknown.config.settings.show_forecast = false;
+        assert_eq!(
+            heading_of(&unknown, Lang::En, false),
+            Heading {
+                title: "Cursor has reached its limit".into(),
+                detail: None
+            }
+        );
+        // Turned off: back to the forecast.
+        if let Some(a) = snap
+            .config
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == ids::CURSOR)
+        {
+            a.enabled = false;
+        }
+        assert_eq!(
+            heading_of(&snap, Lang::En, false).title,
+            "Claude · perso runs out in ~45 min"
+        );
+    }
+
+    #[test]
+    fn heading_is_calm_when_nothing_runs_out_and_plain_without_data() {
+        let snap = heading_snapshot(&[]);
+        let h = heading_of(&snap, Lang::En, false);
+        assert_eq!(h.title, "No account runs out before its reset");
+        assert_eq!(h.detail, None);
+        assert_eq!(
+            heading_of(&snap, Lang::Fr, true).title,
+            "Aucun compte ne sera épuisé avant sa réinitialisation"
+        );
+        // No readings at all.
+        let mut empty = snap.clone();
+        empty.accounts.clear();
+        assert_eq!(
+            heading_of(&empty, Lang::En, false),
+            Heading {
+                title: "Accounts".into(),
+                detail: None
+            }
+        );
+        assert_eq!(heading_of(&empty, Lang::Fr, true).title, "Comptes");
+        // Readings without any forecast, or the forecast turned off: plain too.
+        let mut bare = snap.clone();
+        for v in bare.accounts.iter_mut() {
+            if let Some(r) = v.reading.as_mut() {
+                r.windows.iter_mut().for_each(|w| w.forecast = None);
+            }
+        }
+        assert_eq!(heading_of(&bare, Lang::En, false).title, "Accounts");
+        let mut quiet = heading_snapshot(&[(codenotch_core::demo::ids::CODEX, 60, 120)]);
+        quiet.config.settings.show_forecast = false;
+        assert_eq!(heading_of(&quiet, Lang::En, false).title, "Accounts");
     }
 
     #[test]
@@ -2191,6 +2976,130 @@ mod tests {
         assert_eq!(
             line(&s, Lang::En, &off),
             "Current session · 61% used · 39% left"
+        );
+    }
+
+    #[test]
+    fn update_button_follows_the_version_on_offer() {
+        let available = UpdateState::Available {
+            version: "0.3.0".into(),
+            notes: String::new(),
+            notes_url: None,
+            forced: false,
+            manual: false,
+        };
+        // Hidden without a version on offer, or once up to date.
+        assert_eq!(update_button(Lang::En, &available, None), None);
+        assert_eq!(update_button(Lang::En, &UpdateState::Idle, None), None);
+        let up = UpdateState::UpToDate {
+            checked_at: 0,
+            manual: true,
+        };
+        assert_eq!(update_button(Lang::En, &up, Some("0.3.0")), None);
+
+        let b = update_button(Lang::En, &available, Some("0.3.0")).unwrap();
+        assert_eq!(
+            b,
+            UpdateButton {
+                title: "Update".into(),
+                detail: "Version 0.3.0 available".into(),
+                progress: None,
+                busy: false,
+            }
+        );
+        assert_eq!(update_button_tip(&b), "Update · Version 0.3.0 available");
+        let b = update_button(Lang::Fr, &available, Some("0.3.0")).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.detail.as_str()),
+            ("Mise à jour", "Version 0.3.0 disponible")
+        );
+        assert_eq!(
+            update_button_tip(&b),
+            "Mise à jour · Version 0.3.0 disponible"
+        );
+
+        // A re-check or a failure forgets the version in the state: the button keeps it.
+        for state in [
+            UpdateState::Checking { manual: false },
+            UpdateState::Failed {
+                message: "offline".into(),
+                manual: true,
+            },
+        ] {
+            let b = update_button(Lang::Fr, &state, Some("0.3.0")).unwrap();
+            assert_eq!(b.detail, "Version 0.3.0 disponible");
+            assert!(!b.busy);
+        }
+
+        let ready = UpdateState::Ready {
+            version: "0.3.0".into(),
+            forced: false,
+        };
+        let b = update_button(Lang::En, &ready, Some("0.3.0")).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.detail.as_str()),
+            ("Update", "Version 0.3.0 ready to install")
+        );
+        assert!(!b.busy);
+        let b = update_button(Lang::Fr, &ready, Some("0.3.0")).unwrap();
+        assert_eq!(b.detail, "Version 0.3.0 prête à installer");
+
+        let dl = UpdateState::Downloading {
+            version: "0.3.0".into(),
+            progress: 42,
+            forced: false,
+        };
+        let b = update_button(Lang::En, &dl, Some("0.3.0")).unwrap();
+        assert_eq!(
+            b,
+            UpdateButton {
+                title: "Downloading…".into(),
+                detail: "42%".into(),
+                progress: Some(42),
+                busy: true,
+            }
+        );
+        let b = update_button(Lang::Fr, &dl, Some("0.3.0")).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.detail.as_str()),
+            ("Téléchargement…", "42 %")
+        );
+
+        let installing = UpdateState::Installing {
+            version: "0.3.0".into(),
+        };
+        let b = update_button(Lang::En, &installing, Some("0.3.0")).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.detail.as_str()),
+            ("Restarting…", "Version 0.3.0")
+        );
+        assert!(b.busy && b.progress.is_none());
+        let b = update_button(Lang::Fr, &installing, Some("0.3.0")).unwrap();
+        assert_eq!(b.title, "Redémarrage…");
+    }
+
+    /// Hot reload: after the dry run of an install the button is clickable again and says what
+    /// happened; the General row says the same and still offers the install.
+    #[test]
+    fn a_dev_dry_run_reads_downloaded_not_installed() {
+        let done = UpdateState::DevDownloaded {
+            version: "0.3.0".into(),
+        };
+        let b = update_button(Lang::En, &done, Some("0.3.0")).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.detail.as_str()),
+            ("Update", "Downloaded, not installed (dev mode)")
+        );
+        assert!(!b.busy && b.progress.is_none());
+        let b = update_button(Lang::Fr, &done, Some("0.3.0")).unwrap();
+        assert_eq!(b.detail, "Téléchargée, non installée (mode dev)");
+        let (text, action) = update_line(Lang::En, &done, None, 0);
+        assert_eq!(text, "Downloaded, not installed (dev mode)");
+        assert_eq!(action, UpdateAction::Install);
+        let (text, _) = update_line(Lang::Fr, &done, Some(0), 0);
+        assert!(
+            text.starts_with("Téléchargée, non installée (mode dev) · "),
+            "{text}"
         );
     }
 
@@ -2817,6 +3726,237 @@ mod tests {
         assert_eq!(
             analytics_outcome(Some(&s), shown - 1),
             Some(Err("disk".into()))
+        );
+    }
+
+    /// A summary with figures (detailed facts) for the page-state tests.
+    fn summary_with_facts() -> AnalyticsSummary {
+        let mut s = summary();
+        s.detail = codenotch_core::analytics::SharedDetail::new(
+            codenotch_core::analytics::AnalyticsDetail {
+                facts: vec![codenotch_core::analytics::UsageFact {
+                    date: "2026-11-02".into(),
+                    provider: ProviderKind::Claude,
+                    model: "opus".into(),
+                    tokens: TokenCounts {
+                        input: 10,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn page_view_keeps_figures_while_refreshing() {
+        let s = summary_with_facts();
+        assert_eq!(
+            analytics_view(Some(&s), None),
+            AnalyticsView::Figures { refreshing: false }
+        );
+        // Refresh pressed on this summary: the same figures, dimmed.
+        assert_eq!(
+            analytics_view(Some(&s), Some(s.generated_at)),
+            AnalyticsView::Figures { refreshing: true }
+        );
+        // Nothing yet: "Reading…" only while a request is pending.
+        assert_eq!(analytics_view(None, Some(0)), AnalyticsView::Reading);
+        assert_eq!(analytics_view(None, None), AnalyticsView::Idle);
+        // A summary without the detailed tables.
+        assert_eq!(analytics_view(Some(&summary()), None), AnalyticsView::Idle);
+        assert_eq!(
+            analytics_view(Some(&AnalyticsSummary::default()), None),
+            AnalyticsView::Empty { days: 0 }
+        );
+        // A failure with nothing to show: the error (Retry); with figures: the figures.
+        let failed = AnalyticsSummary {
+            error: Some("boom".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            analytics_view(Some(&failed), None),
+            AnalyticsView::Failed("boom".into())
+        );
+        assert_eq!(
+            analytics_view(Some(&failed), Some(0)),
+            AnalyticsView::Reading
+        );
+        let mut stale = summary_with_facts();
+        stale.error = Some("boom".into());
+        assert_eq!(
+            analytics_view(Some(&stale), None),
+            AnalyticsView::Figures { refreshing: false }
+        );
+    }
+
+    #[test]
+    fn the_page_asks_once_by_itself() {
+        // Opened with nothing computed: ask.
+        assert!(should_auto_refresh(None, None, false));
+        // Not twice, whatever the engine did (off, silent, failed).
+        assert!(!should_auto_refresh(None, None, true));
+        // Not while a request is pending.
+        assert!(!should_auto_refresh(None, Some(0), false));
+        // Not over figures, an empty period or an error (Retry is manual).
+        assert!(!should_auto_refresh(
+            Some(&summary_with_facts()),
+            None,
+            false
+        ));
+        assert!(!should_auto_refresh(
+            Some(&AnalyticsSummary::default()),
+            None,
+            false
+        ));
+        let failed = AnalyticsSummary {
+            error: Some("boom".into()),
+            ..Default::default()
+        };
+        assert!(!should_auto_refresh(Some(&failed), None, false));
+        // A summary without the detailed tables is asked for once too.
+        assert!(should_auto_refresh(Some(&summary()), None, false));
+    }
+
+    /// Views of `config`'s accounts with the given plan names (by account index).
+    fn views_with_plans(config: &Config, plans: &[Option<&str>]) -> Vec<AccountView> {
+        config
+            .accounts
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, a)| {
+                let mut v = AccountView::new(a.clone());
+                if let Some(Some(plan)) = plans.get(i) {
+                    let mut r = codenotch_core::model::Reading::fresh(&a, 1, vec![]);
+                    r.plan = Some((*plan).into());
+                    v.reading = Some(r);
+                }
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plans_section_groups_per_provider_and_leaves_out_providers_without_a_log() {
+        use ProviderKind::{Claude, Codex, Copilot, Cursor, Grok};
+        let mut config = config_with(&[Claude, Claude, Cursor, Codex, Grok, Copilot]);
+        config.settings.usd_to_eur = 0.9;
+        // Two Claude plans, Codex with an unknown plan; Cursor with a saved price.
+        let views = views_with_plans(
+            &config,
+            &[
+                Some("Max 20x"),
+                Some("Pro"),
+                Some("Ultra"),
+                None,
+                None,
+                None,
+            ],
+        );
+        apply(
+            &mut config,
+            &Edit::PlanPrice {
+                key: "Cursor Ultra".into(),
+                eur: Some(200.0),
+            },
+        )
+        .unwrap();
+        let s = summary();
+        let m = plans_model(Some(&s), &config, &views);
+        assert_eq!(m.uncompared, vec![Cursor, Grok, Copilot]);
+        assert_eq!(
+            config.settings.plan_prices_eur.get("Cursor Ultra"),
+            Some(&Value::from(200.0)),
+            "the saved price stays"
+        );
+        assert_eq!(m.groups.len(), 2);
+        let claude = &m.groups[0];
+        assert_eq!(claude.provider, Claude);
+        assert_eq!(
+            claude
+                .lines
+                .iter()
+                .map(|l| l.key.as_str())
+                .collect::<Vec<_>>(),
+            ["Claude Max 20x", "Claude Pro"]
+        );
+        // One outcome for the provider: its whole use against both plans (list prices).
+        let o = claude.outcome.expect("outcome");
+        let days = 30.0 / codenotch_core::DAYS_PER_MONTH;
+        let month = (200.0 + 20.0) * 0.9;
+        assert!((o.used_eur - 9.0).abs() < 1e-9);
+        assert!((o.paid_eur.unwrap() - month * days).abs() < 1e-9);
+        assert!(o.list_price && o.lower_bound);
+        assert!(o.ratio().unwrap() < 1.0 && !o.pays_off());
+        assert!((o.fill() as f64 - 9.0 / (month * days)).abs() < 1e-6);
+        // Codex: no usage in the period, no plan price known.
+        let codex = &m.groups[1];
+        assert_eq!(codex.lines[0].key, "Codex");
+        let o = codex.outcome.expect("outcome");
+        assert_eq!(
+            (o.used_eur, o.paid_eur, o.ratio(), o.fill()),
+            (0.0, None, None, 0.0)
+        );
+        // No figures yet: the rows and fields, no outcome.
+        let m = plans_model(None, &config, &views);
+        assert!(m.groups.iter().all(|g| g.outcome.is_none()));
+        assert_eq!(m.groups.len(), 2);
+    }
+
+    #[test]
+    fn plan_outcome_pays_off_from_ratio_one() {
+        let mut config = config_with(&[ProviderKind::Claude]);
+        let views = views_with_plans(&config, &[Some("Pro")]);
+        let s = summary();
+        // 10 $ × 0.5 = 5 € used; a 5 € / month plan over 30 days is a little under 5 €.
+        config.settings.usd_to_eur = 0.5;
+        apply(
+            &mut config,
+            &Edit::PlanPrice {
+                key: "Claude Pro".into(),
+                eur: Some(5.0),
+            },
+        )
+        .unwrap();
+        let o = plans_model(Some(&s), &config, &views).groups[0]
+            .outcome
+            .expect("outcome");
+        assert!(!o.list_price);
+        assert!(o.ratio().unwrap() >= 1.0 && o.pays_off());
+        assert_eq!(o.fill(), 1.0, "the fill stops at the plan price");
+        // 0 leaves the plan out: no price, no meter.
+        apply(
+            &mut config,
+            &Edit::PlanPrice {
+                key: "Claude Pro".into(),
+                eur: Some(0.0),
+            },
+        )
+        .unwrap();
+        let o = plans_model(Some(&s), &config, &views).groups[0]
+            .outcome
+            .expect("outcome");
+        assert_eq!((o.paid_eur, o.pays_off()), (None, false));
+        // Zero usage against a price: ×0, an empty meter.
+        let mut idle = s.clone();
+        idle.per_provider.clear();
+        apply(
+            &mut config,
+            &Edit::PlanPrice {
+                key: "Claude Pro".into(),
+                eur: Some(20.0),
+            },
+        )
+        .unwrap();
+        let o = plans_model(Some(&idle), &config, &views).groups[0]
+            .outcome
+            .expect("outcome");
+        assert_eq!(
+            (o.ratio(), o.fill(), o.lower_bound),
+            (Some(0.0), 0.0, false)
         );
     }
 

@@ -81,7 +81,7 @@ impl Tokens {
 /// Codex cumulative totals (`info.total_token_usage`) as last seen in a rollout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CodexTotal {
-    /// Input including cached input.
+    /// Input including cached input and cache writes.
     #[serde(default)]
     pub input: u64,
     #[serde(default)]
@@ -107,8 +107,25 @@ pub struct Bucket {
     pub model: String,
     #[serde(default)]
     pub project: String,
+    /// As parsed. For Codex, `input` still holds the cache writes (see
+    /// [`Bucket::counted_tokens`]).
     #[serde(default)]
     pub tokens: Tokens,
+}
+
+impl Bucket {
+    /// The tokens to count and price, each once. Codex's `input_tokens` counts every prompt
+    /// token, the cached ones and the ones written to the cache alike: OpenAI's prompt-caching
+    /// guide bills ordinary input as input − cached − cache writes. The buckets store `input −
+    /// cached` as parsed, `cache_write` beside it; the writes are taken out of `input` here, at
+    /// read time, so every cache file already on disk is counted right without a re-index.
+    pub fn counted_tokens(&self) -> Tokens {
+        let mut t = self.tokens;
+        if self.cli == "codex" {
+            t.input = t.input.saturating_sub(t.cache_write);
+        }
+        t
+    }
 }
 
 /// Usage counted for the most recent Claude message, so a later streaming re-write of the same
@@ -259,6 +276,48 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_cache_writes_are_counted_once() {
+        let tokens = Tokens {
+            input: 100,
+            output: 7,
+            cache_write: 30,
+            cache_read: 40,
+            cache_write_1h: 0,
+        };
+        let codex = Bucket {
+            cli: "codex".into(),
+            tokens,
+            ..Default::default()
+        };
+        assert_eq!(
+            codex.counted_tokens(),
+            Tokens {
+                input: 70,
+                ..tokens
+            }
+        );
+        assert_eq!(codex.counted_tokens().total(), 70 + 7 + 30 + 40);
+        // Claude's input never includes its cache writes.
+        let claude = Bucket {
+            cli: "claude".into(),
+            tokens,
+            ..Default::default()
+        };
+        assert_eq!(claude.counted_tokens(), tokens);
+        // More writes than input (a hand-edited file): never below zero.
+        let odd = Bucket {
+            cli: "codex".into(),
+            tokens: Tokens {
+                input: 5,
+                cache_write: 9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(odd.counted_tokens().input, 0);
+    }
 
     const OLD: &str = r#"{"version":1,"files":{
         "C:\\t\\a.jsonl":{"size":10,"offset":10,"recent":["msg_1"],"total":null,"model":"claude-opus-5-5","cwd":"C:\\p",

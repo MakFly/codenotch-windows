@@ -1,9 +1,9 @@
-//! Instant hover tooltips in the shadcn/ui `ChartTooltip` style, shared by every statistics
+//! Instant hover tooltips in the popover material, shared by every statistics
 //! tooltip: the area chart's hover card, the heat grids (activity heatmap, weekday × hour) and
 //! small hover hints (KPI deltas).
 //!
-//! * [`tooltip_card`]: the card itself — rounded-lg, `border`/50, `background` fill, 10 × 6 px
-//!   padding, 12 px text, large shadow; a medium-weight header, then rows of
+//! * [`tooltip_card`]: the card itself — 8 px radius, hairline, `popover` fill, 10 × 6 px
+//!   padding, 12 px text, a soft shadow; a medium-weight header, then rows of
 //!   `[swatch] name … value`.
 //! * [`HoverGrid`]: a grid of equal cells (any element drawn inside, laid out on a fixed
 //!   pitch). One keyed hover state per grid holds the hovered cell; the cell is computed from
@@ -12,7 +12,7 @@
 //!   anchored above the cell (below it near the top of the window, towards the left near the
 //!   right edge), never clipped by the window, and goes away as soon as the pointer leaves.
 //! * [`HoverTip`]: the same card over any element.
-//! * [`SideTip`]: the plain shadcn `Tooltip` bubble (inverted colours, one line) on the right of
+//! * [`SideTip`]: a one-line [`plain_tip`] bubble on the right of
 //!   an element, instant (labels of the collapsed settings sidebar).
 //!
 //! Placement and hit-testing are pure functions below, unit tested.
@@ -90,7 +90,7 @@ impl TipContent {
     }
 }
 
-/// The shadcn `ChartTooltip` card (not positioned).
+/// The tooltip card (not positioned).
 pub fn tooltip_card(t: &Theme, content: &TipContent) -> Div {
     let row = |r: &TipRow| {
         div()
@@ -129,9 +129,9 @@ pub fn tooltip_card(t: &Theme, content: &TipContent) -> Div {
         .py(px(6.))
         .rounded(px(8.))
         .border_1()
-        .border_color(t.border.opacity(0.5))
-        .bg(t.background)
-        .shadow_lg()
+        .border_color(t.popover_border)
+        .bg(t.popover)
+        .shadow_md()
         .font_family(t.fonts.text)
         .text_size(px(12.))
         .line_height(px(LINE_H))
@@ -147,7 +147,7 @@ pub fn tooltip_card(t: &Theme, content: &TipContent) -> Div {
             div()
                 .pt(px(4.))
                 .border_t_1()
-                .border_color(t.border.opacity(0.5))
+                .border_color(t.border)
                 .child(row(r))
         } else {
             row(r)
@@ -478,20 +478,23 @@ pub const PLAIN_TIP_H: f32 = 28.0;
 /// Gap between an element and its [`SideTip`].
 pub const SIDE_TIP_GAP: f32 = 8.0;
 
-/// The shadcn `Tooltip` bubble: inverted colours (foreground fill, background text), 12 px,
-/// 6 px radius, 12 × 6 px padding, one line.
+/// A one-line tooltip bubble in the popover material (popover fill, hairline, soft shadow),
+/// 12 px text, 6 px radius, 10 px side padding.
 pub fn plain_tip(t: &Theme, text: SharedString) -> Div {
     div()
         .h(px(PLAIN_TIP_H))
         .flex()
         .items_center()
-        .px(px(12.))
+        .px(px(10.))
         .rounded(px(6.))
-        .bg(t.foreground)
+        .border_1()
+        .border_color(t.popover_border)
+        .bg(t.popover)
+        .shadow_md()
         .font_family(t.fonts.text)
         .text_size(px(12.))
         .line_height(px(16.))
-        .text_color(t.background)
+        .text_color(t.foreground)
         .whitespace_nowrap()
         .child(text)
 }
@@ -503,8 +506,8 @@ pub fn side_anchor(anchor: (f32, f32, f32, f32), tip_h: f32) -> (f32, f32) {
     (x + w + SIDE_TIP_GAP, y + (h - tip_h) / 2.0)
 }
 
-/// Any element with an instant [`plain_tip`] on its right while hovered (shadcn sidebar rail:
-/// `TooltipContent side="right"`). Shown at once, gone as soon as the pointer leaves; drawn on
+/// Any element with an instant [`plain_tip`] on its right while hovered (the collapsed
+/// sidebar's labels). Shown at once, gone as soon as the pointer leaves; drawn on
 /// top of everything and kept inside the window.
 #[derive(IntoElement)]
 pub struct SideTip {

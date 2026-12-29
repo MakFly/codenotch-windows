@@ -50,7 +50,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, SetWindowRgn};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -238,6 +238,20 @@ mod imp {
         unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 }
     }
 
+    /// Left, right and middle physical buttons: held (high bit) and pressed since the previous
+    /// read (low bit). Reading clears the low bits — for every caller of the process, so
+    /// [`primary_button_down`] elsewhere can eat one; the high bit still catches any press
+    /// longer than a poll.
+    pub fn mouse_buttons() -> crate::fold::Buttons {
+        let mut b = crate::fold::Buttons::default();
+        for (i, vk) in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().enumerate() {
+            let state = unsafe { GetAsyncKeyState(vk as i32) } as u16;
+            b.down[i] = state & 0x8000 != 0;
+            b.pressed[i] = state & 0x0001 != 0;
+        }
+        b
+    }
+
     /// Windows "Animation effects" off.
     pub fn reduced_motion() -> bool {
         let mut on: i32 = 1;
@@ -395,6 +409,9 @@ mod imp {
     }
     pub fn alt_down() -> bool {
         false
+    }
+    pub fn mouse_buttons() -> crate::fold::Buttons {
+        crate::fold::Buttons::default()
     }
     pub fn reduced_motion() -> bool {
         false

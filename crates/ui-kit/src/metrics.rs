@@ -77,9 +77,10 @@ pub const RESET_CARD_H: f32 = 150.0;
 pub const RESET_CARD_SHOW_MS: u64 = 6000;
 
 /// Default settings window size (logical px), shrunk to the work area of smaller screens
-/// ([`SETTINGS_MARGIN`] on every side) and centered.
-pub const SETTINGS_W: f32 = 1872.0;
-pub const SETTINGS_H: f32 = 1100.0;
+/// ([`SETTINGS_MARGIN`] on every side) and centered. Sized for the content: a 224 px sidebar
+/// and a page column of about 880 px.
+pub const SETTINGS_W: f32 = 1180.0;
+pub const SETTINGS_H: f32 = 820.0;
 /// Free space kept around the default settings window inside the work area (logical px).
 pub const SETTINGS_MARGIN: f32 = 24.0;
 /// Minimum size of the (resizable) settings window.
@@ -87,13 +88,9 @@ pub const SETTINGS_MIN_W: f32 = 800.0;
 pub const SETTINGS_MIN_H: f32 = 560.0;
 /// Expanded navigation pane width.
 pub const SETTINGS_SIDEBAR_W: f32 = 224.0;
-/// Collapsed navigation rail: icons only (shadcn `--sidebar-width-icon`, 3rem).
-pub const SETTINGS_SIDEBAR_RAIL_W: f32 = 48.0;
-/// Margin between the window edges / the sidebar and the inset content panel (shadcn `m-2`).
-pub const SETTINGS_INSET_MARGIN: f32 = 8.0;
-/// Corner radius of the inset content panel (`rounded-xl`).
-pub const SETTINGS_INSET_RADIUS: f32 = 12.0;
-/// Header bar of the content panel (page title, sidebar toggle, caption buttons; shadcn `h-12`).
+/// Collapsed navigation rail: icons only.
+pub const SETTINGS_SIDEBAR_RAIL_W: f32 = 52.0;
+/// Header strip of the page (sidebar toggle, page actions, caption buttons).
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 /// Window width under which the sidebar collapses to the rail (the saved preference is kept).
 pub const SETTINGS_AUTO_COLLAPSE_W: f32 = 900.0;
@@ -101,14 +98,13 @@ pub const SETTINGS_AUTO_COLLAPSE_W: f32 = 900.0;
 pub const SETTINGS_SIDEBAR_ANIM_MS: u64 = 200;
 /// Caption button width.
 pub const SETTINGS_CAPTION_W: f32 = 46.0;
-/// Padding of the page body (shadcn `p-6`), [`SETTINGS_CONTENT_PAD_NARROW`] in a narrow window.
-pub const SETTINGS_CONTENT_PAD: f32 = 24.0;
-pub const SETTINGS_CONTENT_PAD_NARROW: f32 = 16.0;
-/// Content max width (Settings app: 1000).
-pub const SETTINGS_CONTENT_MAX_W: f32 = 1000.0;
-/// Content max width of the statistics page (a dashboard: room for 5 KPI cards and a full
-/// year of heatmap).
-pub const SETTINGS_STATS_MAX_W: f32 = 1120.0;
+/// Side padding of the page body, [`SETTINGS_CONTENT_PAD_NARROW`] in a narrow window.
+pub const SETTINGS_CONTENT_PAD: f32 = 40.0;
+pub const SETTINGS_CONTENT_PAD_NARROW: f32 = 24.0;
+/// Content max width of a settings page.
+pub const SETTINGS_CONTENT_MAX_W: f32 = 880.0;
+/// Content max width of the statistics page (room for a full year of heatmap).
+pub const SETTINGS_STATS_MAX_W: f32 = 1000.0;
 
 #[cfg(test)]
 mod tests {

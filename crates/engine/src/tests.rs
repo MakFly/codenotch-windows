@@ -556,6 +556,221 @@ fn discovery_adds_new_accounts_once_and_they_get_fetched() {
     r.stop();
 }
 
+/// Engine options as the app builds them after `Config::load_or_default` failed on the config
+/// file, plus the defaults it returned.
+fn after_failed_load(o: &mut EngineOptions) -> Config {
+    let (config, err) = Config::load_or_default(&o.paths.config());
+    assert!(err.is_some(), "the load must fail");
+    o.storage_error = err;
+    config
+}
+
+/// What the engine must leave alone while the config failed to load: the file byte for byte
+/// (discovery, recentre and a refused hooks job all run), the history beyond the default
+/// `history_hours`, and the persisted state of accounts it cannot see.
+fn runs_on_defaults_without_writing(mut o: EngineOptions, original: &[u8]) {
+    let paths = o.paths.clone();
+    o.tuning.prune_delay = Duration::ZERO;
+    let gone = Account::new(ProviderKind::Grok, "Grok");
+    let mut state = PersistedState::default();
+    state
+        .readings
+        .insert(gone.id.clone(), fresh_reading(&gone, T0 - 60, 5.0));
+    state.save(&paths.state()).unwrap();
+    let point = |at| codenotch_core::HistoryPoint {
+        account_id: gone.id.clone(),
+        label: "Current session".into(),
+        at,
+        used_percent: 1.0,
+        resets_at: None,
+    };
+    History::new(paths.history())
+        .append(&[point(T0 - 30 * 24 * 3600), point(T0 - 3600)])
+        .unwrap();
+    let config = after_failed_load(&mut o);
+    let error = o.storage_error.clone();
+
+    let r = Running::start(config, o);
+    let s =
+        r.snapshot(|s| s.accounts.len() == 1 && reading_of(s, &s.accounts[0].account.id).is_some());
+    assert_eq!(s.accounts[0].account.name, "Codex", "discovered in memory");
+    assert_eq!(s.storage_error, error);
+    r.send(Command::Recentre);
+    r.send(Command::RemoveHooks);
+    r.notice();
+    r.send(Command::ToggleNotch);
+    let s = r.snapshot(|s| s.notch_hidden);
+    assert_eq!(s.storage_error, error, "a skipped save keeps the error");
+    wait_until(|| {
+        PersistedState::load(&paths.state())
+            .readings
+            .contains_key(&s.accounts[0].account.id)
+    });
+    r.stop();
+    assert_eq!(std::fs::read(paths.config()).unwrap(), original);
+    let state = PersistedState::load(&paths.state());
+    assert!(state.readings.contains_key(&gone.id), "state kept");
+    let kept = History::new(paths.history())
+        .read_all()
+        .iter()
+        .filter(|p| p.account_id == gone.id)
+        .count();
+    assert_eq!(kept, 2, "history not pruned");
+    let names: Vec<String> = std::fs::read_dir(paths.root())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains("unreadable")), "{names:?}");
+}
+
+/// Contents of the config backups in the data folder.
+fn backups_in(paths: &Paths) -> Vec<Vec<u8>> {
+    let found: Vec<_> = std::fs::read_dir(paths.root())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("config.gpui.unreadable-"))
+        .collect();
+    found.iter().map(|p| std::fs::read(p).unwrap()).collect()
+}
+
+fn codex_found() -> Arc<FakeProvider> {
+    FakeProvider::with(
+        ProviderKind::Codex,
+        300,
+        vec![Account::new(ProviderKind::Codex, "Codex")],
+        &[],
+        0,
+    )
+}
+
+#[test]
+fn a_config_that_is_not_json_is_never_overwritten_by_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = options(dir.path(), vec![codex_found()], &clock());
+    std::fs::create_dir_all(o.paths.root()).unwrap();
+    let original = b"{ \"accounts\": [ oops";
+    std::fs::write(o.paths.config(), original).unwrap();
+    runs_on_defaults_without_writing(o, original);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_config_held_at_startup_is_never_overwritten_by_the_engine() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = options(dir.path(), vec![codex_found()], &clock());
+    let mine = Account::new(ProviderKind::Claude, "Mine");
+    config_with(vec![mine]).save(&o.paths.config()).unwrap();
+    let original = std::fs::read(o.paths.config()).unwrap();
+    // Held with no sharing (a scanner) for longer than the load retries, then released.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(o.paths.config())
+        .unwrap();
+    let config = after_failed_load(&mut o);
+    drop(held);
+    assert_eq!(config, Config::default());
+    let error = o.storage_error.clone();
+    let paths = o.paths.clone();
+    let r = Running::start(config, o);
+    let s = r.snapshot(|s| s.accounts.len() == 1);
+    assert_eq!(s.accounts[0].account.name, "Codex");
+    r.send(Command::Recentre);
+    let s = r.snapshot(|s| s.config.settings.widget_placement.y == 0.5);
+    assert_eq!(s.storage_error, error);
+    r.stop();
+    assert_eq!(std::fs::read(paths.config()).unwrap(), original);
+}
+
+#[test]
+fn an_explicit_save_after_a_failed_load_keeps_a_backup_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = options(dir.path(), Vec::new(), &clock());
+    let paths = o.paths.clone();
+    std::fs::create_dir_all(paths.root()).unwrap();
+    let backups = || backups_in(&paths);
+
+    for (run, original) in [&b"{ first"[..], &b"{ second"[..]].into_iter().enumerate() {
+        std::fs::write(paths.config(), original).unwrap();
+        let config = after_failed_load(&mut o);
+        let r = Running::start(config, o.clone());
+        let mut cfg = Config::default();
+        cfg.settings.language = "fr".into();
+        cfg.settings.widget_placement.y = 0.9;
+        r.send(Command::SaveConfig(Box::new(cfg)));
+        let s = r.snapshot(|s| s.config.settings.language == "fr");
+        assert_eq!(s.storage_error, None, "a real save clears the error");
+        assert_eq!(
+            Config::load(&paths.config()).unwrap().settings.language,
+            "fr"
+        );
+        assert_eq!(backups().len(), run + 1, "earlier backups kept");
+        assert!(backups().iter().any(|b| b == original));
+        // Saving is back to normal after it.
+        r.send(Command::Recentre);
+        r.snapshot(|s| s.config.settings.widget_placement.y == 0.5);
+        wait_until(|| {
+            Config::load(&paths.config())
+                .unwrap()
+                .settings
+                .widget_placement
+                .y
+                == 0.5
+        });
+        r.stop();
+    }
+    let mut kept = backups();
+    kept.sort();
+    assert_eq!(kept, vec![b"{ first".to_vec(), b"{ second".to_vec()]);
+
+    // A file that is gone needs no backup.
+    std::fs::write(paths.config(), "{ third").unwrap();
+    let config = after_failed_load(&mut o);
+    std::fs::remove_file(paths.config()).unwrap();
+    let r = Running::start(config, o);
+    r.send(Command::SaveConfig(Box::default()));
+    wait_until(|| paths.config().exists());
+    r.stop();
+    assert_eq!(backups().len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_explicit_save_is_refused_when_the_backup_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = options(dir.path(), Vec::new(), &clock());
+    let paths = o.paths.clone();
+    std::fs::create_dir_all(paths.root()).unwrap();
+    std::fs::write(paths.config(), "{ broken").unwrap();
+    let config = after_failed_load(&mut o);
+    let r = Running::start(config, o);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(paths.config())
+        .unwrap();
+    let mut cfg = Config::default();
+    cfg.settings.language = "fr".into();
+    r.send(Command::SaveConfig(Box::new(cfg)));
+    assert!(r.notice().contains("backup"));
+    let s = r.snapshot(|s| {
+        s.storage_error
+            .as_deref()
+            .is_some_and(|e| e.contains("backup"))
+    });
+    assert_ne!(s.config.settings.language, "fr", "not applied");
+    drop(held);
+    // Still refusing engine-side saves afterwards.
+    r.send(Command::Recentre);
+    r.send(Command::ToggleNotch);
+    r.snapshot(|s| s.notch_hidden);
+    r.stop();
+    assert_eq!(std::fs::read(paths.config()).unwrap(), b"{ broken");
+    assert!(backups_in(&paths).is_empty());
+}
+
 #[test]
 fn fresh_reading_is_persisted_to_state_and_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -1210,6 +1425,7 @@ fn update_check_states() {
             if version == "99.0.0"
     ));
     assert_eq!(s.update_checked_at, Some(T0));
+    assert_eq!(s.update_version.as_deref(), Some("99.0.0"));
     r.stop();
 
     // Automatic check (notify mode by default), nothing published yet.
@@ -1245,8 +1461,10 @@ fn update_check_states() {
     r.stop();
 }
 
+/// The manifest URL setting is used, and a new version shows no Windows notification (the
+/// settings window's Update button and the tray entry are its only sign).
 #[test]
-fn update_manifest_url_setting_and_windows_notification() {
+fn update_manifest_url_setting_and_no_windows_notification() {
     let dir = tempfile::tempdir().unwrap();
     let url = "https://updates.example.com/codenotch.json";
     let mut o = update_options(
@@ -1259,33 +1477,12 @@ fn update_manifest_url_setting_and_windows_notification() {
     let mut cfg = Config::default();
     cfg.settings.update_manifest_url = url.into();
     let r = Running::start(cfg, o);
-    r.snapshot(|s| matches!(&s.update, UpdateState::Available { manual: false, .. }));
-    wait_until(|| !toast.shown().is_empty());
-    let shown = toast.shown();
-    assert_eq!(shown.len(), 1);
-    assert!(shown[0].0.contains("99.0.0"), "{shown:?}");
-    // A manual check of the same version shows no second notification.
+    let s = r.snapshot(|s| matches!(&s.update, UpdateState::Available { manual: false, .. }));
+    assert_eq!(s.update_version.as_deref(), Some("99.0.0"));
     r.send(Command::CheckUpdate);
     r.snapshot(|s| matches!(&s.update, UpdateState::Available { manual: true, .. }));
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(toast.shown().len(), 1);
-    r.stop();
-
-    // Notifications off: none.
-    let mut o = update_options(
-        dir.path(),
-        FakeHttp::new().on(url, 200, &update_manifest("99.0.0", b"zip")),
-    );
-    o.tuning.update_delay = Some(Duration::from_millis(10));
-    let toast = Arc::new(codenotch_notify::RecordingToast::new());
-    o.toast = Some(toast.clone());
-    let mut cfg = Config::default();
-    cfg.settings.update_manifest_url = url.into();
-    cfg.settings.notifications = false;
-    let r = Running::start(cfg, o);
-    r.snapshot(|s| matches!(&s.update, UpdateState::Available { .. }));
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(toast.shown().is_empty());
+    assert!(toast.shown().is_empty(), "{:?}", toast.shown());
     r.stop();
 }
 
@@ -1466,6 +1663,27 @@ fn state_is_flushed_on_shutdown_when_debounced() {
     assert!(PersistedState::load(&paths.state())
         .readings
         .contains_key(&a.id));
+}
+
+/// A config sent right before the engine is stopped (the settings window flushing its edits
+/// while the app quits, e.g. when the hot reloader closes stdin) is written before the stop.
+#[test]
+fn a_config_sent_just_before_shutdown_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = options(dir.path(), Vec::new(), &clock());
+    let paths = o.paths.clone();
+    for round in 0..20 {
+        let r = Running::start(Config::default(), o.clone());
+        let mut cfg = Config::default();
+        cfg.settings.onboarding_done = Some(true);
+        cfg.settings.poll_seconds = 120 + round;
+        r.send(Command::SaveConfig(Box::new(cfg)));
+        r.stop();
+        let (saved, err) = Config::load_or_default(&paths.config());
+        assert_eq!(err, None);
+        assert_eq!(saved.settings.onboarding_done, Some(true), "round {round}");
+        assert_eq!(saved.settings.poll_seconds, 120 + round, "round {round}");
+    }
 }
 
 #[test]

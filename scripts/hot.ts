@@ -1,9 +1,9 @@
 import { watch, type FSWatcher } from "node:fs";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { parseArgs } from "node:util";
+import { dataDir, devBinDir, removeOldCopies, replaceFile, resetDevState } from "./dev-state";
 
 const root = resolve(import.meta.dir, "..");
 const { values, positionals: appArgs } = parseArgs({
@@ -12,6 +12,7 @@ const { values, positionals: appArgs } = parseArgs({
         cargo: { type: "string" },
         "target-dir": { type: "string" },
         safe: { type: "boolean" },
+        fresh: { type: "boolean" },
     },
     allowPositionals: true,
 });
@@ -19,10 +20,24 @@ const cargo = values.cargo ?? "cargo";
 const target = resolve(root, values["target-dir"] ?? (process.env.CARGO_TARGET_DIR || "target"));
 const executables = ["codenotch.exe", "codenotch-hook.exe"];
 const buildFiles = new Set(["Cargo.toml", "Cargo.lock"]);
-const session = await mkdtemp(join(tmpdir(), "codenotch-hot-"));
+// The session's own data folder, kept between runs (see scripts/dev-state.ts).
+const data = dataDir(root, process.env);
+if (values.fresh) {
+    try {
+        const existed = await resetDevState(root, process.env);
+        console.log(`[hot] --fresh: ${existed ? "deleted" : "nothing to delete in"} ${data.dir}.`);
+    } catch (error) {
+        console.error(`[hot] --fresh refused: ${error instanceof Error ? error.message : error}`);
+        process.exit(1);
+    }
+}
+const bin = devBinDir(root);
+await mkdir(bin, { recursive: true });
+await removeOldCopies(bin);
+console.log(`[hot] Data folder: ${data.dir}${data.explicit ? " (CODENOTCH_DATA_DIR)" : ""}.`);
 const appEnv = {
     ...process.env,
-    CODENOTCH_DATA_DIR: join(session, "state"),
+    CODENOTCH_DATA_DIR: data.dir,
     ...(values.safe ? { CODENOTCH_NO_SPAWN: "1" } : {}),
 };
 
@@ -63,14 +78,17 @@ async function rebuild() {
     if (stop.signal.aborted || pending) return;
 
     // Windows locks running executables. Keep the previous build running from
-    // the session directory until Cargo successfully links both new binaries.
+    // .dev\bin until Cargo successfully links both new binaries.
     await closeApp();
     if (stop.signal.aborted) return;
     for (const executable of executables) {
-        await copyFile(join(target, "debug", executable), join(session, executable));
+        const aside = await replaceFile(join(target, "debug", executable), join(bin, executable));
+        if (aside) {
+            console.log(`[hot] ${executable} in .dev\\bin was still running (another make dev?); moved it aside.`);
+        }
     }
     if (stop.signal.aborted) return;
-    app = Bun.spawn([join(session, executables[0]), "--hot-reload", ...appArgs], {
+    app = Bun.spawn([join(bin, executables[0]), "--hot-reload", ...appArgs], {
         cwd: root,
         env: appEnv,
         // Bun handles Ctrl+C and closes stdin so the app can shut down cleanly.
@@ -82,6 +100,15 @@ async function rebuild() {
     Readable.fromWeb(app.stdout).pipe(process.stdout, { end: false });
     Readable.fromWeb(app.stderr).pipe(process.stderr, { end: false });
     console.log("[hot] CodeNotch started (PID " + app.pid + ").");
+    const started = app;
+    // Says so when it ends on its own (tray Quit, a crash, or another CodeNotch already using
+    // this data folder, which then gets asked to open its settings instead).
+    void started.exited.then((code) => {
+        if (app === started) {
+            app = undefined;
+            console.log(`[hot] CodeNotch exited (code ${code}). It starts again on the next save.`);
+        }
+    });
 }
 
 function fail(error: unknown) {
@@ -116,7 +143,7 @@ function watchSources(name: string) {
             if (fromTarget === "" || (!isAbsolute(fromTarget) && !/^\.\.(?:[\\/]|$)/.test(fromTarget))) {
                 return;
             }
-            if (/(^|[\\/])(?:target|dist|\.git)([\\/]|$)/i.test(filename)) return;
+            if (/(^|[\\/])(?:target|dist|\.git|\.dev)([\\/]|$)/i.test(filename)) return;
             if (/(^|[\\/])(?:4913$|\.#|~\$)|~$|\.(?:sw[pox]|tmp|bak|orig)$/i.test(filename)) return;
         }
         onChange();
@@ -145,7 +172,7 @@ try {
     for (const watcher of watchers) watcher.close();
     await build;
     await closeApp();
-    await rm(session, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await removeOldCopies(bin);
     process.off("SIGINT", requestStop);
     process.off("SIGTERM", requestStop);
 }

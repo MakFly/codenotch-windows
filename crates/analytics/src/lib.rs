@@ -35,7 +35,8 @@
 //!
 //! Threading: [`compute`] is blocking and may take seconds on a first run (well under a second
 //! afterwards); the engine calls it on a worker thread at start-up, on
-//! `Command::RefreshAnalytics`, and at most every 10 minutes. Concurrent calls are serialised.
+//! `Command::RefreshAnalytics` (the settings page asks once when it opens with nothing
+//! computed yet), and every 15 minutes. Concurrent calls are serialised.
 
 pub mod cache;
 pub mod index;
@@ -228,7 +229,7 @@ mod tests {
         let tc = |ts: &str, input: u64, cached: u64, output: u64| {
             format!("{{\"timestamp\":\"{ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"output_tokens\":{output}}}}}}}}}\n")
         };
-        let head = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"C:\\\\work\\\\cli\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n";
+        let head = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"C:\\\\work\\\\cli\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-7-nova\"}}\n";
         write(&rollout, &format!("{head}{}", tc(&t(3), 300, 200, 30)));
 
         let r =
@@ -237,7 +238,7 @@ mod tests {
         assert!(r.stats.cache_saved);
         assert_eq!(r.total.tokens.output, 1530);
         assert_eq!(r.total.unpriced_tokens, 330);
-        assert_eq!(r.unpriced_models, ["gpt-6-luna"]);
+        assert_eq!(r.unpriced_models, ["gpt-7-nova"]);
         let expected = (100.0 * 4.0 + 1000.0 * 20.0 + 100.0 * 2.0 + 500.0 * 10.0) / 1e6;
         assert!((r.total.cost_usd - expected).abs() < 1e-12);
         assert_eq!(r.summary.total_tokens, r.total.tokens);
@@ -276,7 +277,7 @@ mod tests {
         // pricing.json prices the Codex model.
         write(
             &pricing_path(&paths),
-            r#"{"models":{"gpt-6-luna":{"input":1,"output":8,"cacheRead":0.1,"cacheWrite":1}}}"#,
+            r#"{"models":{"gpt-7-nova":{"input":1,"output":8,"cacheRead":0.1,"cacheWrite":1}}}"#,
         );
         let r4 = compute(&Config::default(), &env, &paths, now).expect("summary");
         assert!(r4.total_cost_usd > r3.total.cost_usd);

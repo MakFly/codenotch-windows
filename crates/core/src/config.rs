@@ -26,6 +26,27 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// `fs::read`, retried for up to ~300 ms while another process holds the file with a
+/// sharing or lock violation (antivirus or OneDrive scanning it). Other errors return at once.
+fn read_retrying(path: &Path) -> std::io::Result<Vec<u8>> {
+    const ATTEMPTS: u32 = 7;
+    let mut attempt = 1;
+    loop {
+        match std::fs::read(path) {
+            Err(err) if attempt < ATTEMPTS && is_transient(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33).
+fn is_transient(err: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33))
+}
+
 /// A string that must not appear in logs or `Debug` output (e.g. a Telegram chat id).
 /// Serialises as a plain JSON string.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -819,32 +840,77 @@ impl Config {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Load from `path`. A missing file gives `Ok(Config::default())`.
+    /// Load from `path`. A missing file gives `Ok(Config::default())`. A read refused because
+    /// another process holds the file (antivirus, OneDrive) is retried for a few hundred ms.
     pub fn load(path: &Path) -> Result<Config> {
-        match std::fs::read_to_string(path) {
+        let text = read_retrying(path).and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        });
+        match text {
             Ok(text) => Config::parse(&text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(err) => Err(Error::io(path.display().to_string(), err)),
         }
     }
 
-    /// Load, never failing: on error returns defaults plus a user-facing message. When the file
-    /// exists but cannot be parsed it is first **copied** to `<name>.unreadable.json` (the
-    /// original stays in place until the next save).
+    /// Load, never failing and never writing: on error returns defaults plus a user-facing
+    /// message. The caller must then not save over the file on its own (the engine only writes
+    /// it on an explicit save, after [`Config::backup`]).
     pub fn load_or_default(path: &Path) -> (Config, Option<String>) {
         match Config::load(path) {
             Ok(config) => (config, None),
-            Err(err) => {
-                if matches!(err, Error::Json(_)) {
-                    let backup = path.with_extension("unreadable.json");
-                    let _ = std::fs::copy(path, backup);
-                }
-                (
-                    Config::default(),
-                    Some(format!("{}: {err}", path.display())),
-                )
-            }
+            Err(err) => (
+                Config::default(),
+                Some(format!("{}: {err}", path.display())),
+            ),
         }
+    }
+
+    /// Copy the file at `path` to a new `<stem>.unreadable-<local time>.json` beside it, never
+    /// replacing an earlier copy (`-2`, `-3`… on a name clash). `Ok(None)` when there is no
+    /// file to keep.
+    pub fn backup(path: &Path) -> Result<Option<std::path::PathBuf>> {
+        use std::io::Write;
+        let context = |err| Error::io(format!("backup of {}", path.display()), err);
+        let bytes = match read_retrying(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(context(err)),
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".into());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        for n in 1..=100u32 {
+            let suffix = if n == 1 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            let target = path.with_file_name(format!("{stem}.unreadable-{stamp}{suffix}.json"));
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(context(err)),
+            };
+            let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+            if let Err(err) = written {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                return Err(context(err));
+            }
+            return Ok(Some(target));
+        }
+        Err(Error::other(format!(
+            "backup of {}: too many backups this second",
+            path.display()
+        )))
     }
 
     /// Save atomically (temp file + rename).
@@ -1159,7 +1225,101 @@ mod tests {
         let (config, err) = Config::load_or_default(&path);
         assert_eq!(config, Config::default());
         assert!(err.is_some());
-        assert!(dir.path().join("config.gpui.unreadable.json").exists());
+        // Loading never writes: no copy, the file as it was.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn a_valid_file_loads_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.gpui.json");
+        let config = Config::parse(OWNER_SHAPE).unwrap();
+        config.save(&path).unwrap();
+        assert_eq!(Config::load_or_default(&path), (config, None));
+    }
+
+    /// Opens `path` with no sharing at all, as a scanner holding the file does.
+    #[cfg(windows)]
+    fn hold_exclusively(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_is_an_error_after_a_bounded_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.gpui.json");
+        Config::parse(OWNER_SHAPE).unwrap().save(&path).unwrap();
+        let held = hold_exclusively(&path);
+        let started = std::time::Instant::now();
+        let (config, err) = Config::load_or_default(&path);
+        let took = started.elapsed();
+        assert_eq!(config, Config::default());
+        assert!(err.is_some());
+        assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        assert!(
+            Config::backup(&path).is_err(),
+            "a held file cannot be copied"
+        );
+        drop(held);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_briefly_held_file_loads_after_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.gpui.json");
+        let config = Config::parse(OWNER_SHAPE).unwrap();
+        config.save(&path).unwrap();
+        let held = hold_exclusively(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        assert_eq!(Config::load(&path).unwrap(), config);
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn backups_never_replace_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.gpui.json");
+        assert_eq!(Config::backup(&path).unwrap(), None, "nothing to keep");
+        std::fs::write(&path, "{ first").unwrap();
+        let first = Config::backup(&path).unwrap().unwrap();
+        std::fs::write(&path, "{ second").unwrap();
+        let second = Config::backup(&path).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"{ first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"{ second");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("config.gpui.unreadable-"), "{name}");
+        assert!(name.ends_with(".json"), "{name}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ second", "original kept");
+    }
+
+    /// RUSTSEC-2026-0649/-0650/-0659 (fixed in serde_json 1.0.157): text nested through the
+    /// private `RawValue` key overflowed the stack. The payload (~1.7 MB) is built as in the
+    /// advisory; only returning matters, not the result.
+    #[test]
+    fn nested_raw_value_payload_does_not_overflow() {
+        let mut text = String::from("null");
+        for _ in 0..400 {
+            let inner = format!("{}{text}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            text = format!(r#"{{"$serde_json::private::RawValue":"{inner}"}}"#);
+        }
+        let _ = serde_json::from_str::<Value>(&text);
+        let _ = Config::parse(&text);
     }
 
     #[test]

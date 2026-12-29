@@ -1,43 +1,50 @@
-//! The statistics page ("Statistiques") in the shadcn/ui `dashboard-01` look: filters row
-//! (period toggle group, provider, model), the period summary ("Paid vs used": plan price and
-//! API-equivalent cost as two bars on one scale, the ×N, six figure rows), the "Évolution" area
-//! chart (`ChartAreaInteractive`), the activity heatmap, by-model shares, the hours grid and
-//! the plans. Refresh lives in the header bar
-//! ([`SettingsView::stats_refresh_button`]). Every figure comes from `crate::stats` over
-//! `AnalyticsSummary::detail`, filtered client-side by the page's local
-//! [`StatsUi`](crate::stats::StatsUi).
+//! The statistics page, top to bottom: the heading sentence (the API-equivalent cost of the
+//! period against the plan price, [`SettingsView::analytics_heading`]); the filters row (the
+//! period on the left, provider and model on the right); the overview, one untitled surface of
+//! six figures in a 3 × 2 grid (2 × 3 on a narrow page) divided by hairlines, and under it the
+//! models without a public price when there are some; then "Evolution", "Activity", "By model"
+//! and "Activity hours"; last the "Plans" section (`SettingsView::plans_section`, in
+//! `pages.rs`): per Claude Code / Codex plan, used vs paid over the period on one meter next to
+//! its monthly price field, and the dollar rate.
+//!
+//! Opening the page with nothing computed asks the engine once by itself; a refresh keeps the
+//! previous figures on screen (dimmed) until the new summary arrives. Refresh lives in the
+//! header strip ([`SettingsView::stats_refresh_button`]). Every figure comes from `crate::stats`
+//! over `AnalyticsSummary::detail`, filtered client-side by the page's local
+//! [`StatsUi`](crate::stats::StatsUi); the page state from `logic::analytics_view`.
 
 use crate::i18n::{t, tf};
-use crate::logic::{self, AnalyticsState, Edit};
-use crate::stats::{self, HeatCell, Kpis, Metric, SeriesKey, StatsUi, Trend};
+use crate::logic::{self, AnalyticsState, AnalyticsView, Edit};
+use crate::stats::{self, HeatCell, Kpis, Metric, SeriesKey, StatsUi};
 use crate::view::SettingsView;
 use crate::widgets::{
-    caption, glyph, note, section_card, Btn, BtnKind, ComboBox, Segmented, CAPTION, DESC, FONT,
-    SHELL_INSET, SHELL_RADIUS,
+    caption, glyph, note, section_card, surface, Btn, BtnKind, ComboBox, Segmented, CAPTION, DESC,
+    SECTION_GAP,
 };
 use codenotch_core::analytics::AnalyticsDetail;
 use codenotch_core::format;
 use codenotch_core::{AnalyticsSummary, Command, Lang, Snapshot};
 use codenotch_ui_kit::metrics::SETTINGS_STATS_MAX_W;
-use codenotch_ui_kit::theme::lerp;
 use codenotch_ui_kit::{AreaChart, ChartSeries, HoverGrid, HoverTip, Theme, TipContent, TipRow};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, relative, AnyElement, Context, Div, Font, FontFeatures, FontWeight, Hsla, IntoElement,
-    ParentElement, SharedString, Styled, Window,
+    div, px, relative, AnyElement, App, Context, Div, Font, FontFeatures, FontWeight, Hsla,
+    IntoElement, ParentElement, SharedString, Styled, Window,
 };
 use std::sync::Arc;
 
-/// Gap between cards of a row / grid (shadcn `gap-4`).
-const GAP: f32 = 16.0;
-/// Padding inside a card (shadcn `px-6` / `py-6`).
-const CARD_PAD: f32 = 24.0;
+/// Gap between two sections side by side.
+const GAP: f32 = 24.0;
+/// Padding inside a surface.
+const CARD_PAD: f32 = 20.0;
+/// Width a surface's outline takes (1 px each side).
+const SURFACE_INSET: f32 = 2.0;
 /// Width of the weekday labels left of the heat grids.
-const ROW_LABEL_W: f32 = 30.0;
+const ROW_LABEL_W: f32 = 34.0;
 /// Row height of the hours grid (one caption line).
 const ROW_H: f32 = 18.0;
-/// Weekday / month labels of the heat grids.
-const HEAT_LABEL: f32 = 11.0;
+/// Weekday / month labels of the heat grids (the smallest text of the app).
+const HEAT_LABEL: f32 = CAPTION;
 /// Models listed in "By model" (the rest is summed up in a caption).
 const MODEL_ROWS: usize = 8;
 fn s(text: impl Into<String>) -> SharedString {
@@ -45,17 +52,27 @@ fn s(text: impl Into<String>) -> SharedString {
 }
 
 /// Mark `logic::cost_text` puts before a lower-bound figure ("≥ 12 $").
-const LOWER_BOUND: &str = "≥";
+pub(crate) const LOWER_BOUND: &str = "≥";
 /// Mark before an estimated figure (a plan price from public list prices: "≈ 18 €").
-const ESTIMATE: &str = "≈";
-/// Size of a figure's "≥" / "≈", relative to its number, and its smallest size (it stays
-/// legible next to a 15 px amount).
+pub(crate) const ESTIMATE: &str = "≈";
+/// Size of a figure's "≥" / "≈", relative to its number, and its smallest size.
 const BOUND_SCALE: f32 = 0.62;
 const MARK_MIN_PX: f32 = 12.0;
-/// Half of (ascent - descent) per px of font size (Segoe UI): gpui centres the glyphs in the
-/// line height, so a smaller run in a line box as tall sits this much higher per px of size
-/// difference; moving it down by as much puts both on one baseline.
+/// Half of (ascent - descent) per px of font size: gpui centres the glyphs in the line height,
+/// so a smaller run in a line box as tall sits this much higher per px of size difference;
+/// moving it down by as much puts both on one baseline.
 const BASELINE_K: f32 = 0.41;
+
+/// Overview cells: padding, label size and line, value size and line, caption line.
+const CELL_PAD_X: f32 = 20.0;
+const CELL_PAD_Y: f32 = 16.0;
+const CELL_LABEL_PX: f32 = 13.0;
+const CELL_LABEL_LH: f32 = 18.0;
+const CELL_VALUE_PX: f32 = 22.0;
+const CELL_VALUE_LH: f32 = 30.0;
+const CELL_CAPTION_LH: f32 = 16.0;
+/// Opacity of the previous figures while a refresh runs.
+const REFRESHING_OPACITY: f32 = 0.6;
 
 /// The settings text font with tabular numerals (figures keep their width as they change).
 fn figure_font(t_: &Theme) -> Font {
@@ -65,9 +82,9 @@ fn figure_font(t_: &Theme) -> Font {
     }
 }
 
-/// A KPI / metric value: `size` px `weight`, tabular numerals, truncated. A leading "≥" (lower
-/// bound) or "≈" (estimate) is set apart from the number: 62 % of its size (12 px at least),
-/// regular weight, 60 % of its opacity, on its baseline, a small gap after it.
+/// A figure: `size` px `weight`, tabular numerals, truncated. A leading "≥" (lower bound) or
+/// "≈" (estimate) is set apart from the number: 62 % of its size (12 px at least), regular
+/// weight, 60 % of its opacity, on its baseline, a small gap after it.
 fn figure(
     t_: &Theme,
     text: String,
@@ -115,72 +132,12 @@ fn figure(
     }
 }
 
-/// Size of the summary's headline figure when there is no plan to compare with (the
-/// API-equivalent cost); smaller in a narrow window.
-const HERO_PX: f32 = 32.0;
-const HERO_PX_NARROW: f32 = 28.0;
-/// The summary's "×N": the card's one prominent figure.
-const RATIO_PX: f32 = 28.0;
-/// Amounts of the paid / used rows and values of the figure rows.
-const VALUE_PX: f32 = 15.0;
-/// Line height of the paid / used rows and of the figure rows' first line.
-const ROW_LH: f32 = 20.0;
-/// Paid / used bars: thickness and corner radius (squared off, not pills).
-const BAR_H: f32 = 10.0;
-const BAR_RADIUS: f32 = 2.0;
-/// Paid / used rows: label column, amount column and the gap between columns
-/// (wide, narrow window).
-const CMP_LABEL_W: (f32, f32) = (88.0, 72.0);
-const CMP_AMOUNT_W: (f32, f32) = (112.0, 96.0);
-const CMP_GAP: (f32, f32) = (16.0, 12.0);
-/// Vertical padding of a figure row (the hairline between rows sits at its edge).
-const FIG_ROW_PAD: f32 = 12.0;
-/// Space between the two columns of figure rows (their hairline sits in the middle).
-const FIG_COL_GAP: f32 = 48.0;
-
-/// Top offset that puts a `size` px line (`line_h` tall) on the baseline of a `hero` px line
-/// (`hero_line_h` tall) that starts at the same top (see [`BASELINE_K`]).
-fn baseline_pad(hero: f32, hero_line_h: f32, size: f32, line_h: f32) -> f32 {
-    ((hero_line_h / 2.0 + BASELINE_K * hero) - (line_h / 2.0 + BASELINE_K * size)).round()
-}
-
-/// One figure row of the summary: label, value, an optional caption under the label and an
-/// optional hover card with the details that have no row of their own.
-struct FigRow {
-    label: String,
-    value: String,
-    caption: Option<String>,
-    tip: Option<(&'static str, TipContent)>,
-}
-
-impl FigRow {
-    fn new(label: &str, value: String) -> Self {
-        FigRow {
-            label: label.to_string(),
-            value,
-            caption: None,
-            tip: None,
-        }
-    }
-    /// Caption parts, joined with " · " (empty ones dropped).
-    fn caption(mut self, parts: impl IntoIterator<Item = Option<String>>) -> Self {
-        let parts: Vec<String> = parts
-            .into_iter()
-            .flatten()
-            .filter(|p| !p.is_empty())
-            .collect();
-        self.caption = (!parts.is_empty()).then(|| parts.join(" · "));
-        self
-    }
-    fn tip(mut self, id: &'static str, content: TipContent) -> Self {
-        self.tip = Some((id, content));
-        self
-    }
-}
-
-/// A figure row: label (13 px muted) on the left, value (15 px medium, tabular, foreground)
-/// on the right on the label's baseline, the caption (12 px muted, wrapping) under the label.
-fn fig_row(t_: &Theme, f: FigRow) -> AnyElement {
+/// One overview cell: label (13 px muted), value (22 px semibold, tabular), one caption line
+/// (12 px muted, truncated; kept as an empty line so every cell is as tall), the hover card
+/// over it when it has one. Every cell has a left hairline, transparent in the first column,
+/// so all cells are as wide.
+fn overview_cell(t_: &Theme, c: stats::Cell, first_col: bool) -> AnyElement {
+    let muted = t_.muted_foreground;
     let body = div()
         .flex()
         .flex_col()
@@ -188,114 +145,80 @@ fn fig_row(t_: &Theme, f: FigRow) -> AnyElement {
         .min_w(px(0.))
         .child(
             div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .pt(px(baseline_pad(VALUE_PX, ROW_LH, DESC, ROW_LH)))
-                        .text_size(px(DESC))
-                        .line_height(px(ROW_LH))
-                        .text_color(t_.muted_foreground)
-                        .truncate()
-                        .child(f.label),
-                )
-                .child(div().flex_none().child(figure(
-                    t_,
-                    f.value,
-                    VALUE_PX,
-                    ROW_LH,
-                    FontWeight::MEDIUM,
-                    t_.foreground,
-                ))),
+                .text_size(px(CELL_LABEL_PX))
+                .line_height(px(CELL_LABEL_LH))
+                .text_color(muted)
+                .truncate()
+                .child(c.label),
         )
-        .when_some(f.caption, |d, c| {
-            d.child(
-                div()
-                    .text_size(px(CAPTION))
-                    .line_height(px(16.))
-                    .text_color(t_.muted_foreground)
-                    .child(c),
-            )
-        });
-    match f.tip {
-        Some((id, tip)) => HoverTip::new(id, *t_, body, tip).into_any_element(),
-        None => body.into_any_element(),
-    }
-}
-
-/// Figure rows in `cols` columns (1 or 2), filled row by row so the rows of both columns line
-/// up. Hairlines between the rows of a column; in 2 columns, a vertical hairline between the
-/// columns (the horizontal ones stop short of it).
-fn fig_rows(t_: &Theme, rows: Vec<AnyElement>, cols: usize) -> Div {
-    let cols = cols.clamp(1, 2);
-    let cell = |el: Option<AnyElement>, first: bool| {
-        div()
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w(px(0.))
-            .py(px(FIG_ROW_PAD))
-            .when(!first, |d| d.border_t_1().border_color(t_.border))
-            .children(el)
-    };
-    let mut list = div().flex().flex_col();
-    let mut rows = rows.into_iter().peekable();
-    let mut first = true;
-    while rows.peek().is_some() {
-        let a = rows.next();
-        list = list.child(if cols == 1 {
-            div().flex().child(cell(a, first))
-        } else {
-            let b = rows.next();
+        .child(figure(
+            t_,
+            c.value,
+            CELL_VALUE_PX,
+            CELL_VALUE_LH,
+            FontWeight::SEMIBOLD,
+            t_.foreground,
+        ))
+        .child(
             div()
-                .flex()
-                .child(cell(a, first))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(FIG_COL_GAP / 2.0))
-                        .border_r_1()
-                        .border_color(t_.border),
-                )
-                .child(div().flex_none().w(px(FIG_COL_GAP / 2.0 - 1.0)))
-                .child(cell(b, first))
-        });
-        first = false;
+                .h(px(CELL_CAPTION_LH))
+                .text_size(px(CAPTION))
+                .line_height(px(CELL_CAPTION_LH))
+                .text_color(muted)
+                .truncate()
+                .child(c.caption.unwrap_or_default()),
+        );
+    let body = match c.tip {
+        Some(tip) => HoverTip::new(
+            tip.id,
+            *t_,
+            body,
+            TipContent::new(
+                tip.title,
+                tip.rows
+                    .into_iter()
+                    .map(|(name, value)| TipRow::new(name, value))
+                    .collect(),
+            ),
+        )
+        .into_any_element(),
+        None => body.into_any_element(),
+    };
+    div()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w(px(0.))
+        .px(px(CELL_PAD_X))
+        .py(px(CELL_PAD_Y))
+        .border_l_1()
+        .border_color(if first_col {
+            gpui::transparent_black()
+        } else {
+            t_.border
+        })
+        .child(body)
+        .into_any_element()
+}
+
+/// The overview: one surface, the cells in `cols` columns filled row by row, a hairline between
+/// columns and one between rows (never doubled).
+fn overview(t_: &Theme, cells: Vec<stats::Cell>, cols: usize) -> Div {
+    let cols = cols.max(1);
+    let mut grid = div().flex().flex_col();
+    for (r, chunk) in cells.chunks(cols).enumerate() {
+        let row = div()
+            .flex()
+            .when(r > 0, |d| d.border_t_1().border_color(t_.border))
+            .children(
+                chunk
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, c)| overview_cell(t_, c, i == 0)),
+            );
+        grid = grid.child(row);
     }
-    list
-}
-
-/// "↗ +12,5 % vs the previous 30 days" (a reliable change only, see `stats::delta_reliable`).
-fn delta_line(lang: Lang, delta: Option<f64>, days: u32) -> Option<String> {
-    delta.map(|d| {
-        let change = match Trend::of(d).arrow() {
-            Some(a) => format!("{a}\u{a0}{}", stats::signed_pct(lang, d)),
-            None => stats::signed_pct(lang, d),
-        };
-        format!(
-            "{change} {}",
-            tf(
-                lang,
-                "vs the previous {n} days",
-                &[("n", &days.to_string())]
-            )
-        )
-    })
-}
-
-/// "1,2 M tokens without a price" when some tokens have no known price (the costs then
-/// leave them out).
-fn unpriced_line(lang: Lang, unpriced: u64) -> Option<String> {
-    (unpriced > 0).then(|| {
-        tf(
-            lang,
-            "{n} tokens without a price",
-            &[("n", &stats::tok(lang, unpriced))],
-        )
-    })
+    surface(t_).child(grid)
 }
 
 /// Colour of a chart series / model: the provider's hue, a shade of it per model (by its rank
@@ -338,10 +261,18 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let summary = snap.analytics.as_ref();
-        let state = logic::analytics_state(summary, self.analytics_requested);
-        if state != AnalyticsState::Loading {
+        if logic::should_auto_refresh(summary, self.analytics_requested, self.analytics_auto) {
+            // Opened with nothing computed: ask once, without a toast. A channel send to the
+            // engine thread (nothing re-enters this render); `analytics_auto` keeps an engine
+            // that is off, silent or failing from being asked again by this window.
+            self.analytics_auto = true;
+            self.analytics_requested = Some(summary.map_or(0, |s| s.generated_at));
+            self.model.read(cx).send(Command::RefreshAnalytics);
+        }
+        if logic::analytics_state(summary, self.analytics_requested) != AnalyticsState::Loading {
             self.analytics_requested = None;
         }
+        let view = logic::analytics_view(summary, self.analytics_requested);
         let models = summary
             .map(|s| s.detail.models_in(&s.detail.period_from, &s.detail.today))
             .unwrap_or_default();
@@ -351,95 +282,190 @@ impl SettingsView {
             .flex()
             .flex_col()
             .child(self.stats_filters(&models, t_, lang, cx));
-
-        let failed = summary
-            .and_then(|s| s.error.as_deref())
-            .filter(|_| state != AnalyticsState::Loading);
-        if let Some(err) = failed {
-            page = page.child(
-                note(
-                    t_.destructive,
-                    tf(
-                        lang,
-                        "Analytics could not be computed: {msg}",
-                        &[("msg", err)],
-                    ),
-                )
-                .pt(px(10.)),
-            );
-        }
-        match (state, summary) {
-            (AnalyticsState::Loading, _) => {
+        let error_note = |msg: &str| {
+            note(
+                t_.destructive,
+                tf(
+                    lang,
+                    "Analytics could not be computed: {msg}",
+                    &[("msg", msg)],
+                ),
+            )
+            .pt(px(10.))
+        };
+        match (&view, summary) {
+            (AnalyticsView::Figures { refreshing }, Some(sum)) => {
+                if let Some(err) = sum.error.as_deref().filter(|_| !refreshing) {
+                    page = page.child(error_note(err));
+                }
+                page = page.child(self.analytics_body(sum, *refreshing, t_, lang, window, cx));
+            }
+            (AnalyticsView::Reading, _) => {
                 page = page.child(caption(
                     t_,
                     t(lang, "Reading the local transcripts…").to_string(),
                 ));
             }
-            (AnalyticsState::Empty, Some(sum)) if sum.error.is_some() => {}
-            (AnalyticsState::NotComputed, _) | (_, None) => {
-                page = page
-                    .child(caption(t_, t(lang, "No data yet").to_string()))
-                    .child(caption(t_, t(lang, "Press Refresh to read the Claude Code and Codex transcripts on this PC. Nothing leaves your computer.").to_string()));
+            (AnalyticsView::Failed(err), _) => {
+                page = page.child(error_note(err)).child(
+                    div().pt(px(8.)).flex().child(
+                        Btn::new("analytics-retry", t(lang, "Retry").to_string(), *t_)
+                            .kind(BtnKind::Ghost)
+                            .small()
+                            .on_click(self.on_analytics_refresh(cx)),
+                    ),
+                );
             }
-            (AnalyticsState::Empty, Some(sum)) => {
+            (AnalyticsView::Empty { days }, _) => {
                 page = page.child(caption(
                     t_,
                     tf(
                         lang,
-                        "No usage in the last {n} days.",
-                        &[("n", &sum.days.to_string())],
+                        "No usage in the last {n} days: try a longer period.",
+                        &[("n", &days.to_string())],
                     ),
                 ));
             }
-            (AnalyticsState::Ready, Some(sum)) if sum.detail.facts.is_empty() => {
+            _ => {
                 page = page.child(caption(
                     t_,
                     t(lang, "Press Refresh to load the detailed statistics.").to_string(),
                 ));
             }
-            (AnalyticsState::Ready, Some(sum)) => {
-                page = self.analytics_body(page, sum, snap, t_, lang, window, cx);
-            }
         }
 
-        // The page gap, like every block above (the section's own margin is the settings
-        // pages' SECTION_GAP).
-        page.child(self.plans_section(snap, t_, lang, window, cx).mt(px(GAP)))
+        // The plans follow the period's figures (none while there are none to trust). The
+        // section brings its own SECTION_GAP above it, like every section.
+        let plans_summary = match view {
+            AnalyticsView::Figures { .. } | AnalyticsView::Empty { .. } => summary,
+            _ => None,
+        };
+        page.child(self.plans_section(plans_summary, snap, t_, lang, window, cx))
     }
 
-    /// Refresh, as a ghost icon button of the header bar.
+    /// The page heading: the API-equivalent cost of the period against what the plans cost
+    /// ("€412 worth of API use for €180 paid", the ×N under it), or the cost alone without a
+    /// plan price; plain "Analytics" until there are figures (the previous ones count while a
+    /// refresh runs).
+    pub(crate) fn analytics_heading(
+        &self,
+        snap: &Snapshot,
+        _window: &Window,
+        lang: Lang,
+    ) -> (String, Option<String>) {
+        let plain = (t(lang, "Analytics").to_string(), None);
+        let Some(sum) = snap.analytics.as_ref() else {
+            return plain;
+        };
+        if !matches!(
+            logic::analytics_view(Some(sum), self.analytics_requested),
+            AnalyticsView::Figures { .. }
+        ) {
+            return plain;
+        }
+        let ui = self.stats.clone();
+        let k = stats::kpis(&sum.detail, &ui.filter());
+        if k.totals.tokens.total() == 0 {
+            return plain;
+        }
+        let eur = |v: f64| format::money(lang, v, "EUR");
+        let comparisons = logic::comparisons(sum, &self.edited, &snap.accounts);
+        match stats::plan_ratio(&comparisons, &ui) {
+            Some(r) => {
+                let used = r.ratio * r.plan_eur;
+                let used = if r.lower_bound {
+                    format!("{LOWER_BOUND}\u{a0}{}", eur(used))
+                } else {
+                    eur(used)
+                };
+                let paid = if r.list_price {
+                    format!("{ESTIMATE}\u{a0}{}", eur(r.plan_eur))
+                } else {
+                    eur(r.plan_eur)
+                };
+                let title = tf(
+                    lang,
+                    "{used} worth of API use for {paid} paid",
+                    &[("used", &used), ("paid", &paid)],
+                );
+                let key = if r.ratio >= 1.0 {
+                    "{ratio} the plan price over the last {n} days: the plan pays off."
+                } else {
+                    "{ratio} the plan price over the last {n} days: below the plan price."
+                };
+                let detail = tf(
+                    lang,
+                    key,
+                    &[
+                        ("ratio", &stats::ratio_text(lang, r.ratio, false)),
+                        ("n", &k.period_days.to_string()),
+                    ],
+                );
+                (title, Some(detail))
+            }
+            None => {
+                let usd = |v: f64| format::money(lang, v, "USD");
+                let amount = logic::cost_text(k.totals.cost_usd, k.totals.unpriced_tokens, usd)
+                    .replacen(LOWER_BOUND, &format!("{LOWER_BOUND}\u{a0}"), 1)
+                    .replace("\u{a0} ", "\u{a0}");
+                let title = if k.period_days == 1 {
+                    tf(
+                        lang,
+                        "{amount} worth of API use in the last 24 hours",
+                        &[("amount", &amount)],
+                    )
+                } else {
+                    tf(
+                        lang,
+                        "{amount} worth of API use in the last {n} days",
+                        &[("amount", &amount), ("n", &k.period_days.to_string())],
+                    )
+                };
+                (title, None)
+            }
+        }
+    }
+
+    /// Ask the engine for a new run (Refresh, Retry): the loading toast until the summary
+    /// changes, the previous figures kept meanwhile.
+    fn on_analytics_refresh(&self, cx: &mut Context<Self>) -> impl Fn(&mut Window, &mut App) {
+        let view = cx.entity().downgrade();
+        let model = self.model.clone();
+        move |_, cx| {
+            let generated = model
+                .read(cx)
+                .snapshot
+                .analytics
+                .as_ref()
+                .map(|a| a.generated_at)
+                .unwrap_or(0);
+            let _ = view.update(cx, |this, cx| {
+                this.analytics_requested = Some(generated);
+                this.start_analytics_toast(generated, cx);
+                cx.notify();
+            });
+            model.read(cx).send(Command::RefreshAnalytics);
+        }
+    }
+
+    /// Refresh, as a ghost icon button of the header strip.
     pub(crate) fn stats_refresh_button(
         &self,
         t_: &Theme,
         lang: Lang,
         cx: &mut Context<Self>,
     ) -> Btn {
-        let view = cx.entity().downgrade();
-        let model = self.model.clone();
         Btn::new("analytics-refresh", t(lang, "Refresh").to_string(), *t_)
             .icon(glyph::REFRESH)
             .kind(BtnKind::Ghost)
             .small()
-            .on_click(move |_, cx| {
-                let generated = model
-                    .read(cx)
-                    .snapshot
-                    .analytics
-                    .as_ref()
-                    .map(|a| a.generated_at)
-                    .unwrap_or(0);
-                let _ = view.update(cx, |this, cx| {
-                    this.analytics_requested = Some(generated);
-                    this.start_analytics_toast(generated, cx);
-                    cx.notify();
-                });
-                model.read(cx).send(Command::RefreshAnalytics);
-            })
+            .on_click(self.on_analytics_refresh(cx))
     }
 
-    /// Filters row: the period as a toggle group (longest first, like the block's "Last 3
-    /// months / 30 days / 7 days"; a select in a narrow window), then the provider and model
-    /// selects. A new period is saved and recomputed.
+    /// Filters row: the period as a toggle group on the left (longest first; a select in a
+    /// narrow window), the provider and model selects pushed to the right edge (they wrap
+    /// under it, still on the right, when the row is too narrow). A new period is saved and
+    /// recomputed.
     fn stats_filters(
         &mut self,
         models: &[(codenotch_core::ProviderKind, String)],
@@ -545,16 +571,26 @@ impl SettingsView {
             .items_center()
             .gap(px(8.))
             .child(period)
-            .child(provider)
-            .child(model)
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(provider)
+                    .child(model),
+            )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The figures of the period: the overview (and the unpriced-models line under it), then
+    /// "Evolution", "Activity", "By model" + "Activity hours". `refreshing`: they are the
+    /// previous figures while a refresh runs, dimmed.
     fn analytics_body(
         &self,
-        mut page: Div,
         sum: &AnalyticsSummary,
-        snap: &Snapshot,
+        refreshing: bool,
         t_: &Theme,
         lang: Lang,
         window: &mut Window,
@@ -565,8 +601,9 @@ impl SettingsView {
         let filter = ui.filter();
         let k = stats::kpis(d, &filter);
         let width = self.content_width(window, SETTINGS_STATS_MAX_W);
+        let mut page = div().flex().flex_col();
 
-        if u64::from(sum.days) != self.edited.settings.analytics_days {
+        if !refreshing && u64::from(sum.days) != self.edited.settings.analytics_days {
             page = page.child(caption(
                 t_,
                 tf(
@@ -577,22 +614,26 @@ impl SettingsView {
             ));
         }
 
-        let comparisons = logic::comparisons(sum, &self.edited, &snap.accounts);
-        let ratio = stats::plan_ratio(&comparisons, &ui);
-        page = page.child(
-            div()
-                .mt(px(GAP))
-                .child(self.summary_card(&k, ratio, &ui, t_, lang, width)),
-        );
+        // Overview: no title (the period control says which days), then the unpriced models.
+        let fx = logic::fx_rate(&self.edited.settings);
+        page = page.child(div().mt(px(16.)).child(overview(
+            t_,
+            stats::overview_cells(lang, &k, fx),
+            stats::overview_columns(width),
+        )));
+        let shares = stats::model_shares(d, &filter);
+        if let Some(line) = stats::unpriced_note(lang, k.totals.unpriced_tokens, &shares) {
+            page = page.child(caption(t_, line));
+        }
 
         let ranks = stats::model_ranks(d);
         page = page
             .child(
                 div()
-                    .mt(px(GAP))
+                    .mt(px(SECTION_GAP))
                     .child(self.evolution_card(d, &ui, &ranks, t_, lang, width, cx)),
             )
-            .child(div().mt(px(GAP)).child(heatmap_card(
+            .child(div().mt(px(SECTION_GAP)).child(heatmap_card(
                 d,
                 &filter,
                 t_,
@@ -614,464 +655,15 @@ impl SettingsView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(GAP))
+                .gap(px(SECTION_GAP))
                 .child(shares)
                 .child(hours)
         };
-        page.child(div().mt(px(GAP)).child(row))
+        page.child(div().mt(px(SECTION_GAP)).child(row))
+            .when(refreshing, |d| d.opacity(REFRESHING_OPACITY))
     }
 
-    /// The period summary ("Paid vs used"): one card titled with the period, no inner panel.
-    /// It answers whether the plan pays off: [`Self::plan_comparison`] when a plan price
-    /// applies (otherwise the API-equivalent cost as a headline and a hint to set a price),
-    /// then a hairline and six figure rows (2 columns split by a vertical hairline on a wide
-    /// page, 1 in a narrow window).
-    fn summary_card(
-        &self,
-        k: &Kpis,
-        ratio: Option<stats::PlanRatio>,
-        ui: &StatsUi,
-        t_: &Theme,
-        lang: Lang,
-        width: f32,
-    ) -> Div {
-        let fx = logic::fx_rate(&self.edited.settings);
-        let usd = |v: f64| format::money(lang, v, "USD");
-        let eur = |v: f64| format::money(lang, v * fx, "EUR");
-        let unpriced = k.totals.unpriced_tokens;
-        let tk = k.totals.tokens;
-        let dash = || format::DASH.to_string();
-        let days = k.period_days;
-
-        // --- paid vs used ---
-        let comparison = match ratio {
-            Some(r) => self.plan_comparison(r, k, t_, lang),
-            None => {
-                let hero_px = if self.narrow { HERO_PX_NARROW } else { HERO_PX };
-                let caption = [
-                    Some(tf(
-                        lang,
-                        "{amount} at public API prices",
-                        &[("amount", &eur(k.totals.cost_usd))],
-                    )),
-                    delta_line(lang, k.cost_delta, days),
-                    unpriced_line(lang, unpriced),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(DESC))
-                            .line_height(px(18.))
-                            .text_color(t_.muted_foreground)
-                            .child(t(lang, "Used").to_string()),
-                    )
-                    .child(div().mt(px(4.)).child(figure(
-                        t_,
-                        logic::cost_text(k.totals.cost_usd, unpriced, usd),
-                        hero_px,
-                        (hero_px * 1.2).round(),
-                        FontWeight::SEMIBOLD,
-                        t_.foreground,
-                    )))
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(CAPTION))
-                            .line_height(px(16.))
-                            .text_color(t_.muted_foreground)
-                            .child(caption),
-                    )
-                    .child(
-                        div()
-                            .mt(px(16.))
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap_x(px(8.))
-                            .gap_y(px(2.))
-                            .text_size(px(DESC))
-                            .line_height(px(18.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t_.foreground)
-                                    .child(t(lang, "No plan price yet").to_string()),
-                            )
-                            .child(
-                                div().text_color(t_.muted_foreground).child(
-                                    if ui.model.is_some() {
-                                        t(lang, "Plans are per provider")
-                                    } else {
-                                        t(lang, "Set a plan price below")
-                                    }
-                                    .to_string(),
-                                ),
-                            ),
-                    )
-            }
-        };
-
-        // --- figures ---
-        let busiest_caption = k.busiest_day.as_ref().map(|(_, tokens)| {
-            let mut parts = vec![tf(
-                lang,
-                "{tokens} tokens",
-                &[("tokens", &stats::tok(lang, *tokens))],
-            )];
-            parts.extend(
-                k.peak_hour
-                    .map(|h| tf(lang, "peak around {h}:00", &[("h", &h.to_string())])),
-            );
-            parts.join(", ")
-        });
-        let short_days = |n: u32| tf(lang, "{n} d", &[("n", &n.to_string())]);
-        let rows = vec![
-            FigRow::new(t(lang, "Tokens"), stats::tok(lang, tk.total())).caption([
-                Some(tf(
-                    lang,
-                    "{input} input, {output} output",
-                    &[
-                        ("input", &stats::tok(lang, tk.input)),
-                        ("output", &stats::tok(lang, tk.output)),
-                    ],
-                )),
-                delta_line(lang, k.tokens_delta, days),
-            ]),
-            FigRow::new(t(lang, "Sessions"), k.totals.sessions.to_string()).caption([k
-                .tokens_per_session
-                .map(|n| {
-                    tf(
-                        lang,
-                        "{tokens} tokens / session",
-                        &[("tokens", &stats::tok(lang, n))],
-                    )
-                })]),
-            FigRow::new(
-                t(lang, "Cache hit rate"),
-                k.cache_rate.map_or_else(dash, |r| stats::pct(lang, r)),
-            )
-            .caption([Some(tf(
-                lang,
-                "{read} read, {write} written",
-                &[
-                    ("read", &stats::tok(lang, tk.cache_read)),
-                    ("write", &stats::tok(lang, tk.cache_write)),
-                ],
-            ))]),
-            FigRow::new(t(lang, "Monthly projection"), usd(k.monthly_projection))
-                .caption([Some(tf(
-                    lang,
-                    "{eur} per month",
-                    &[("eur", &eur(k.monthly_projection))],
-                ))])
-                .tip(
-                    "stats-projection",
-                    TipContent::new(
-                        tf(
-                            lang,
-                            "At the pace of the last {n} days",
-                            &[("n", &days.to_string())],
-                        ),
-                        vec![TipRow::new(
-                            t(lang, "Cost per active day").to_string(),
-                            k.cost_per_active_day.map_or_else(dash, usd),
-                        )],
-                    ),
-                ),
-            FigRow::new(
-                t(lang, "Active days"),
-                format!("{} / {}", k.active_days, k.period_days),
-            )
-            .caption([Some(tf(
-                lang,
-                "streak {n}, record {best}",
-                &[
-                    ("n", &short_days(k.streak)),
-                    ("best", &short_days(k.best_streak)),
-                ],
-            ))])
-            .tip(
-                "stats-pace",
-                TipContent::new(
-                    t(lang, "Pace").to_string(),
-                    vec![
-                        TipRow::new(
-                            t(lang, "Tokens per active hour").to_string(),
-                            k.tokens_per_active_hour.map_or_else(dash, |n| {
-                                tf(lang, "{tokens} / h", &[("tokens", &stats::tok(lang, n))])
-                            }),
-                        ),
-                        TipRow::new(
-                            t(lang, "Active time slots").to_string(),
-                            k.active_hours.to_string(),
-                        ),
-                    ],
-                ),
-            ),
-            FigRow::new(
-                t(lang, "Busiest day"),
-                k.busiest_day
-                    .as_ref()
-                    .map_or_else(dash, |(date, _)| stats::short_date(lang, date)),
-            )
-            .caption([busiest_caption]),
-        ];
-        let cols = if self.narrow {
-            1
-        } else {
-            stats::figure_columns(width)
-        };
-        let figures = fig_rows(t_, rows.into_iter().map(|f| fig_row(t_, f)).collect(), cols);
-
-        let title = if days == 1 {
-            t(lang, "Last 24 hours").to_string()
-        } else {
-            tf(lang, "Last {n} days", &[("n", &days.to_string())])
-        };
-        // One card, no inner panel (unlike `section_card`): the title, the comparison, a
-        // hairline, the figure rows. The rows bring their own 12 px above and below, so the
-        // card's bottom padding is cut by as much.
-        div()
-            .flex()
-            .flex_col()
-            .px(px(CARD_PAD))
-            .pt(px(CARD_PAD))
-            .pb(px(CARD_PAD - FIG_ROW_PAD))
-            .rounded(px(SHELL_RADIUS))
-            .border_1()
-            .border_color(t_.border)
-            .bg(t_.card)
-            .when(t_.card_shadow, |d| d.shadow_sm())
-            .child(
-                div()
-                    .text_size(px(FONT))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t_.foreground)
-                    .child(title),
-            )
-            .child(div().mt(px(16.)).child(comparison))
-            .child(
-                div()
-                    .mt(px(CARD_PAD))
-                    .pt(px(CARD_PAD - FIG_ROW_PAD))
-                    .border_t_1()
-                    .border_color(t_.border)
-                    .child(figures),
-            )
-    }
-
-    /// Paid vs used on one scale: a "Paid" row (the plan price over the period, a quiet bar)
-    /// and a "Used" row (the API-equivalent cost of the same providers in EUR, a green bar
-    /// when it reaches the plan price, a stronger neutral one below), both bars scaled to the
-    /// larger amount and starting at the same edge. Under them, right-aligned, the ×N (the
-    /// card's one prominent figure, a hover card details it) and its verdict, then one caption
-    /// line: the cost in USD at public API prices, its change, the tokens without a price.
-    /// "≥" marks the used amount only (a lower bound); "≈" marks a paid amount that uses list
-    /// prices, explained in a hover card on its row.
-    fn plan_comparison(&self, r: stats::PlanRatio, k: &Kpis, t_: &Theme, lang: Lang) -> Div {
-        let eur = |v: f64| format::money(lang, v, "EUR");
-        let pick = |v: (f32, f32)| if self.narrow { v.1 } else { v.0 };
-        let (label_w, amount_w, gap) = (pick(CMP_LABEL_W), pick(CMP_AMOUNT_W), pick(CMP_GAP));
-        let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
-        let paid = finite(r.plan_eur);
-        let used = finite(r.ratio * r.plan_eur);
-        let scale = paid.max(used);
-        let share = |v: f64| {
-            if scale > 0.0 {
-                (v / scale).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            }
-        };
-        let pays_off = r.ratio >= 1.0;
-
-        let row = |label: String, amount: String, share: f32, color: Hsla| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(gap))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(label_w))
-                        .text_size(px(DESC))
-                        .line_height(px(ROW_LH))
-                        .text_color(t_.muted_foreground)
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(amount_w))
-                        .flex()
-                        .justify_end()
-                        .child(figure(
-                            t_,
-                            amount,
-                            VALUE_PX,
-                            ROW_LH,
-                            FontWeight::MEDIUM,
-                            t_.foreground,
-                        )),
-                )
-                .child(
-                    div().flex_1().min_w(px(0.)).h(px(BAR_H)).child(
-                        div()
-                            .h_full()
-                            .w(relative(share))
-                            .when(share > 0.0, |d| d.min_w(px(2.)))
-                            .rounded(px(BAR_RADIUS))
-                            .bg(color),
-                    ),
-                )
-        };
-        let paid_amount = if r.list_price {
-            format!("{ESTIMATE} {}", eur(paid))
-        } else {
-            eur(paid)
-        };
-        let used_amount = if r.lower_bound {
-            format!("{LOWER_BOUND} {}", eur(used))
-        } else {
-            eur(used)
-        };
-        let paid_row = row(
-            t(lang, "Paid").to_string(),
-            paid_amount,
-            share(paid),
-            lerp(t_.card, t_.foreground, if t_.dark { 0.24 } else { 0.16 }),
-        );
-        let paid_row = if r.list_price {
-            HoverTip::new(
-                "stats-paid",
-                *t_,
-                paid_row,
-                TipContent::new(
-                    t(lang, "Estimated from public list prices").to_string(),
-                    vec![
-                        TipRow::new(
-                            t(lang, "Plans without a price of yours").to_string(),
-                            tf(
-                                lang,
-                                "list price, {date}",
-                                &[("date", codenotch_core::config::LIST_PRICES_AS_OF)],
-                            ),
-                        ),
-                        TipRow::new(
-                            t(lang, "To leave a plan out").to_string(),
-                            t(lang, "enter 0").to_string(),
-                        ),
-                    ],
-                ),
-            )
-            .into_any_element()
-        } else {
-            paid_row.into_any_element()
-        };
-        let used_row = row(
-            t(lang, "Used").to_string(),
-            used_amount,
-            share(used),
-            if pays_off {
-                t_.success
-            } else {
-                lerp(t_.card, t_.foreground, if t_.dark { 0.55 } else { 0.45 })
-            },
-        );
-
-        let ratio_text = stats::ratio_text(lang, r.ratio, false);
-        let tip = TipContent::new(
-            t(lang, "API-equivalent cost vs plan price").to_string(),
-            vec![
-                TipRow::new(t(lang, "API-equivalent cost").to_string(), eur(used)),
-                TipRow::new(t(lang, "Plan, same period").to_string(), eur(paid)),
-                TipRow::new(
-                    t(lang, "Above ×1, the plan pays off").to_string(),
-                    ratio_text.clone(),
-                )
-                .strong(),
-            ],
-        );
-        let ratio_lh = (RATIO_PX * 1.2).round();
-        let verdict = div()
-            .pt(px(baseline_pad(RATIO_PX, ratio_lh, DESC, 18.)))
-            .text_size(px(DESC))
-            .line_height(px(18.))
-            .text_color(t_.muted_foreground)
-            .child(
-                if pays_off {
-                    t(lang, "The plan pays off")
-                } else {
-                    t(lang, "Below the plan price")
-                }
-                .to_string(),
-            );
-        let verdict_row = div()
-            .mt(px(8.))
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .items_start()
-            .gap_x(px(12.))
-            .child(HoverTip::new(
-                "stats-plan-ratio",
-                *t_,
-                figure(
-                    t_,
-                    ratio_text,
-                    RATIO_PX,
-                    ratio_lh,
-                    FontWeight::SEMIBOLD,
-                    if pays_off {
-                        t_.analytics_plan_positive
-                    } else {
-                        t_.foreground
-                    },
-                ),
-                tip,
-            ))
-            .child(verdict);
-
-        let caption = [
-            Some(tf(
-                lang,
-                "{amount} at public API prices",
-                &[("amount", &format::money(lang, r.api_usd, "USD"))],
-            )),
-            delta_line(lang, k.cost_delta, k.period_days),
-            unpriced_line(lang, k.totals.unpriced_tokens),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(paid_row)
-            .child(used_row)
-            .child(verdict_row)
-            .child(
-                div()
-                    .text_right()
-                    .text_size(px(CAPTION))
-                    .line_height(px(16.))
-                    .text_color(t_.muted_foreground)
-                    .child(caption),
-            )
-    }
-
-    /// "Évolution" (shadcn `ChartAreaInteractive`): title + description, the metric as a
+    /// "Évolution": a section title + description, the metric as a
     /// toggle group at the top right, the stacked area chart full width (250 px).
     #[allow(clippy::too_many_arguments)]
     fn evolution_card(
@@ -1162,7 +754,7 @@ impl SettingsView {
             .axis_format(axis)
             .partial_last(true)
             .total_label(t(lang, "Total").to_string())
-            .width_hint(width - SHELL_INSET - 2.0 * CARD_PAD - 2.0);
+            .width_hint(width - SURFACE_INSET - 2.0 * CARD_PAD);
         section_card(
             t_,
             t(lang, "Evolution").to_string(),
@@ -1185,7 +777,7 @@ fn heatmap_card(
 ) -> Div {
     let days = d.heatmap(filter);
     // As many weeks as fit with legible cells (≥ 10 px), the most recent ones.
-    let avail = width - SHELL_INSET - 2.0 * CARD_PAD - 2.0 - ROW_LABEL_W;
+    let avail = width - SURFACE_INSET - 2.0 * CARD_PAD - ROW_LABEL_W;
     let weeks = stats::heat_weeks(avail);
     let cells = stats::heat_grid(&days, weeks);
     let active = days.iter().filter(|(_, t)| t.tokens.total() > 0).count();
@@ -1480,7 +1072,7 @@ fn hours_card(
     } else {
         width
     };
-    let avail = card_w - SHELL_INSET - 2.0 * CARD_PAD - 2.0 - ROW_LABEL_W;
+    let avail = card_w - SURFACE_INSET - 2.0 * CARD_PAD - ROW_LABEL_W;
     let (cell, gap) = stats::grid_cell(avail, 24, 22.0);
     let pitch = cell + gap;
     // Weekday labels, then the plain cells under one hover grid (instant tooltip).

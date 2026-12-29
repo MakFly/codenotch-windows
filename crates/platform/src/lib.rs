@@ -77,6 +77,40 @@ pub mod console {
         #[cfg(not(windows))]
         true
     }
+
+    static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Catch Ctrl+C and Ctrl+Break on this process's console instead of letting the default
+    /// handler end the process at once: [`interrupted`] turns true and the caller quits
+    /// cleanly. Other console events (closing the window, logoff) keep their default handling.
+    /// Returns false when the handler could not be installed.
+    pub fn catch_interrupts() -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::core::BOOL;
+            use windows_sys::Win32::System::Console::{
+                SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+            };
+            unsafe extern "system" fn handler(event: u32) -> BOOL {
+                if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+                    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    1
+                } else {
+                    0
+                }
+            }
+            // SAFETY: registers a plain function with no captured state; it only stores to an
+            // atomic, which is safe on the console control thread.
+            unsafe { SetConsoleCtrlHandler(Some(handler), 1) != 0 }
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Ctrl+C or Ctrl+Break was pressed since [`catch_interrupts`].
+    pub fn interrupted() -> bool {
+        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// If no proxy env var is set, copy the WinINet proxy (HKCU Internet Settings) into
