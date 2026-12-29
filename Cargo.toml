@@ -23,7 +23,7 @@ default-members = ["crates/app"]
 exclude = ["vendor/gpui"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["Kev"]
