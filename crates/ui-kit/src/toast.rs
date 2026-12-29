@@ -17,7 +17,7 @@
 //! * Each toast carries [`ToastExtras`]: up to two buttons, and whether a click dismisses it
 //!   ([`ToastOptions::persistent`] for a toast only an update may remove).
 //!
-//! Look: 8 px radius, `popover` fill, 1 px `border`, soft shadow (larger in light mode), padding
+//! Look (T3 Code's toast): 8 px radius, opaque `popover` fill, 1 px `popover_border`, soft shadow (larger in light mode), padding
 //! 8 × 10 px, max width 350 px, 14 px text, a 20 px icon on the left (success: green disc and a
 //! white check drawn after a pop; error: red disc and a white ×; loading: spinner). Enter: slide
 //! from −20 px, scale 0.6 → 1, fade, `cubic-bezier(.21, 1.02, .73, 1)` over 350 ms. Exit: fade,
@@ -1032,10 +1032,9 @@ impl Toaster {
                 .py(px(3.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(t.border)
-                .bg(t.background)
-                .hover(|d| d.bg(t.muted))
-                .text_size(px(13.))
+                .border_color(t.input)
+                .hover(|d| d.bg(t.accent))
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.foreground)
                 .child(a.label.clone())
@@ -1112,7 +1111,7 @@ impl Toaster {
                     .rounded(px(8.))
                     .bg(t.popover)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(t.popover_border)
                     .shadow(shadow),
             )
             .children(icon.map(|i| div().opacity(content).child(i)))
@@ -1123,8 +1122,9 @@ impl Toaster {
                     .px(px(2.))
                     .opacity(content)
                     .text_size(px(14.))
-                    .line_height(px(19.))
+                    .line_height(px(20.))
                     .font_family(t.fonts.text)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.foreground)
                     .child(entry.message.clone()),
             )

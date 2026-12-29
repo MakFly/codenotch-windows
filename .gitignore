@@ -3,3 +3,4 @@ dist/
 *.tmp
 .cargo/config.toml
 .claude/
+.dev/

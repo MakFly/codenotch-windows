@@ -1,9 +1,11 @@
 //! Pure model of the statistics page: the UI-local filter (provider / model / chart metric,
-//! never saved), the KPI figures, the chart series, the by-model shares and the activity
+//! never saved), the KPI figures and the overview cells drawn from them, the unpriced-models
+//! line, the texts of the "Plans" rows, the chart series, the by-model shares and the activity
 //! heatmap layout. Everything here derives from `AnalyticsDetail` client-side and is unit
 //! tested; `pages_stats` only draws it.
 
-use crate::logic::Comparison;
+use crate::i18n::{t, tf};
+use crate::logic::{self, Comparison, PlanOutcome};
 use chrono::{Datelike, NaiveDate};
 use codenotch_core::analytics::{
     dates_between, AnalyticsDetail, SeriesBy, UsageFilter, UsageTotals, DAYS_PER_MONTH,
@@ -18,9 +20,11 @@ pub const CHART_SERIES: usize = 5;
 pub const HEAT_COLS: usize = 53;
 /// Smallest heat cell: fewer weeks are shown rather than smaller cells.
 pub const HEAT_MIN_CELL: f32 = 10.0;
-/// Content width from which the summary's figure rows sit in 2 columns (1 below, see
-/// [`figure_columns`]).
-pub const FIGURES_2_COLS_W: f32 = 640.0;
+/// Content width from which the overview sits in 3 columns × 2 rows (2 × 3 below, see
+/// [`overview_columns`]).
+pub const OVERVIEW_3_COLS_W: f32 = 640.0;
+/// Names of unpriced models listed before "+n".
+pub const UNPRICED_NAMES: usize = 3;
 
 // ---------------------------------------------------------------------------------------------
 // Filter
@@ -433,7 +437,7 @@ pub struct PlanRatio {
     pub lower_bound: bool,
     /// Some plan price is a built-in list price (an estimate).
     pub list_price: bool,
-    /// Plan price over the period in EUR ("Paid"; "Used" in EUR = `ratio × plan_eur`).
+    /// Plan price over the period in EUR (the API-equivalent cost in EUR = `ratio × plan_eur`).
     pub plan_eur: f64,
     /// API-equivalent cost of the same providers in USD (public API prices).
     pub api_usd: f64,
@@ -466,6 +470,277 @@ pub fn plan_ratio(comparisons: &[Comparison], ui: &StatsUi) -> Option<PlanRatio>
         plan_eur: plan,
         api_usd: lines.iter().map(|c| c.api_usd).sum(),
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------------------------
+
+/// Hover card of an overview cell: a title over label / value rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellTip {
+    /// Element id of the hover card.
+    pub id: &'static str,
+    pub title: String,
+    pub rows: Vec<(String, String)>,
+}
+
+/// One cell of the overview grid: label, value (a leading "≥" / "≈" is drawn apart), one
+/// caption line and an optional hover card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    pub label: String,
+    pub value: String,
+    pub caption: Option<String>,
+    pub tip: Option<CellTip>,
+}
+
+/// "↗ +12,5 % vs the previous 30 days" (a reliable change only, see [`delta_reliable`]).
+pub fn delta_line(lang: Lang, delta: Option<f64>, days: u32) -> Option<String> {
+    delta.map(|d| {
+        let change = match Trend::of(d).arrow() {
+            Some(a) => format!("{a}\u{a0}{}", signed_pct(lang, d)),
+            None => signed_pct(lang, d),
+        };
+        format!(
+            "{change} {}",
+            tf(
+                lang,
+                "vs the previous {n} days",
+                &[("n", &days.to_string())]
+            )
+        )
+    })
+}
+
+/// The six cells of the overview, in reading order: API-equivalent cost, monthly projection,
+/// tokens, sessions, cache hit rate, active days. `fx`: USD → EUR.
+pub fn overview_cells(lang: Lang, k: &Kpis, fx: f64) -> Vec<Cell> {
+    let usd = |v: f64| format::money(lang, v, "USD");
+    let eur = |v: f64| format::money(lang, v * fx, "EUR");
+    let unpriced = k.totals.unpriced_tokens;
+    let tk = k.totals.tokens;
+    let days = k.period_days;
+    let dash = || format::DASH.to_string();
+    let short_days = |n: u32| tf(lang, "{n} d", &[("n", &n.to_string())]);
+
+    let cost = Cell {
+        label: t(lang, "API-equivalent cost").to_string(),
+        value: logic::cost_text(k.totals.cost_usd, unpriced, usd),
+        caption: delta_line(lang, k.cost_delta, days).or_else(|| {
+            (k.totals.cost_usd > 0.0).then(|| logic::cost_text(k.totals.cost_usd, unpriced, eur))
+        }),
+        tip: None,
+    };
+    let projection = Cell {
+        label: t(lang, "Monthly projection").to_string(),
+        value: logic::cost_text(k.monthly_projection, unpriced, usd),
+        caption: Some(if days == 1 {
+            t(lang, "At the pace of the last 24 hours").to_string()
+        } else {
+            tf(
+                lang,
+                "At the pace of the last {n} days",
+                &[("n", &days.to_string())],
+            )
+        }),
+        tip: Some(CellTip {
+            id: "stats-projection",
+            title: t(lang, "Monthly projection").to_string(),
+            rows: vec![
+                (
+                    t(lang, "In euros").to_string(),
+                    logic::cost_text(k.monthly_projection, unpriced, eur),
+                ),
+                (
+                    t(lang, "Cost per active day").to_string(),
+                    k.cost_per_active_day.map_or_else(dash, usd),
+                ),
+            ],
+        }),
+    };
+    let tokens = Cell {
+        label: t(lang, "Tokens").to_string(),
+        value: tok(lang, tk.total()),
+        caption: Some(tf(
+            lang,
+            "{input} input, {output} output",
+            &[
+                ("input", &tok(lang, tk.input)),
+                ("output", &tok(lang, tk.output)),
+            ],
+        )),
+        tip: k.tokens_delta.map(|d| CellTip {
+            id: "stats-tokens",
+            title: t(lang, "Tokens").to_string(),
+            rows: vec![(
+                tf(
+                    lang,
+                    "Change vs the previous {n} days",
+                    &[("n", &days.to_string())],
+                ),
+                match Trend::of(d).arrow() {
+                    Some(a) => format!("{a}\u{a0}{}", signed_pct(lang, d)),
+                    None => signed_pct(lang, d),
+                },
+            )],
+        }),
+    };
+    let sessions = Cell {
+        label: t(lang, "Sessions").to_string(),
+        value: k.totals.sessions.to_string(),
+        caption: k.tokens_per_session.map(|n| {
+            tf(
+                lang,
+                "{tokens} tokens / session",
+                &[("tokens", &tok(lang, n))],
+            )
+        }),
+        tip: None,
+    };
+    let cache = Cell {
+        label: t(lang, "Cache hit rate").to_string(),
+        value: k.cache_rate.map_or_else(dash, |r| pct(lang, r)),
+        caption: Some(tf(
+            lang,
+            "{read} read, {write} written",
+            &[
+                ("read", &tok(lang, tk.cache_read)),
+                ("write", &tok(lang, tk.cache_write)),
+            ],
+        )),
+        tip: None,
+    };
+    let busiest = k.busiest_day.as_ref().map_or_else(dash, |(date, n)| {
+        format!(
+            "{} · {}",
+            short_date(lang, date),
+            tf(lang, "{tokens} tokens", &[("tokens", &tok(lang, *n))])
+        )
+    });
+    let active = Cell {
+        label: t(lang, "Active days").to_string(),
+        value: format!("{} / {}", k.active_days, days),
+        caption: Some(tf(
+            lang,
+            "Streak {n}, record {best}",
+            &[
+                ("n", &short_days(k.streak)),
+                ("best", &short_days(k.best_streak)),
+            ],
+        )),
+        tip: Some(CellTip {
+            id: "stats-pace",
+            title: t(lang, "Pace").to_string(),
+            rows: vec![
+                (t(lang, "Busiest day").to_string(), busiest),
+                (
+                    t(lang, "Tokens per active hour").to_string(),
+                    k.tokens_per_active_hour.map_or_else(dash, |n| {
+                        tf(lang, "{tokens} / h", &[("tokens", &tok(lang, n))])
+                    }),
+                ),
+                (
+                    t(lang, "Active time slots").to_string(),
+                    k.active_hours.to_string(),
+                ),
+            ],
+        }),
+    };
+    vec![cost, projection, tokens, sessions, cache, active]
+}
+
+/// The line under the overview when tokens of the period have no price under the filter:
+/// "49.1M tokens have no public price (gpt-x, …): costs are a lower bound." — the models with
+/// the most unpriced tokens first, [`UNPRICED_NAMES`] names at most, then "+n".
+pub fn unpriced_note(lang: Lang, unpriced: u64, shares: &[ModelShare]) -> Option<String> {
+    if unpriced == 0 {
+        return None;
+    }
+    let mut models: Vec<&ModelShare> = shares.iter().filter(|m| m.unpriced_tokens > 0).collect();
+    models.sort_by(|a, b| {
+        b.unpriced_tokens
+            .cmp(&a.unpriced_tokens)
+            .then(a.model.cmp(&b.model))
+    });
+    let mut names: Vec<&str> = models
+        .iter()
+        .take(UNPRICED_NAMES)
+        .map(|m| m.model.as_str())
+        .collect();
+    names.dedup();
+    let mut list = names.join(", ");
+    if models.len() > UNPRICED_NAMES {
+        list.push_str(&format!(" +{}", models.len() - UNPRICED_NAMES));
+    }
+    Some(if list.is_empty() {
+        tf(
+            lang,
+            "{tokens} tokens have no public price: costs are a lower bound.",
+            &[("tokens", &tok(lang, unpriced))],
+        )
+    } else {
+        tf(
+            lang,
+            "{tokens} tokens have no public price ({models}): costs are a lower bound.",
+            &[("tokens", &tok(lang, unpriced)), ("models", &list)],
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------------------------
+
+/// Texts of a plan row: "€412 used · ≈ €180 paid" (or "€412 used · no plan price") and the
+/// ratio ("×2.3", "≥ ×2.3" for a lower bound) when a price counts.
+pub fn plan_outcome_text(lang: Lang, o: &PlanOutcome) -> (String, Option<String>) {
+    let eur = |v: f64| format::money(lang, v, "EUR");
+    let used = if o.lower_bound {
+        format!("≥\u{a0}{}", eur(o.used_eur))
+    } else {
+        eur(o.used_eur)
+    };
+    match (o.paid_eur, o.ratio()) {
+        (Some(paid), Some(r)) => {
+            let paid = if o.list_price {
+                format!("≈\u{a0}{}", eur(paid))
+            } else {
+                eur(paid)
+            };
+            (
+                tf(
+                    lang,
+                    "{used} used · {paid} paid",
+                    &[("used", &used), ("paid", &paid)],
+                ),
+                Some(ratio_text(lang, r, o.lower_bound)),
+            )
+        }
+        _ => (
+            tf(lang, "{used} used · no plan price", &[("used", &used)]),
+            None,
+        ),
+    }
+}
+
+/// The caption under the "Plans" section naming the providers whose plans are never compared
+/// ("Cursor, Grok keep no usage log on this PC, so their plans are not compared.").
+pub fn uncompared_caption(lang: Lang, providers: &[ProviderKind]) -> Option<String> {
+    let names: Vec<&str> = providers.iter().map(|p| p.display_name()).collect();
+    match names.len() {
+        0 => None,
+        1 => Some(tf(
+            lang,
+            "{names} keeps no usage log on this PC, so its plan is not compared.",
+            &[("names", names[0])],
+        )),
+        _ => Some(tf(
+            lang,
+            "{names} keep no usage log on this PC, so their plans are not compared.",
+            &[("names", &names.join(", "))],
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -730,13 +1005,13 @@ pub fn month_labels(cells: &[HeatCell], min_cols: usize) -> Vec<(usize, u32)> {
 // Layout
 // ---------------------------------------------------------------------------------------------
 
-/// Columns of the summary's figure rows for a content width: 2 (three rows of two), 1 on a
-/// narrow page.
-pub fn figure_columns(content_w: f32) -> usize {
-    if content_w >= FIGURES_2_COLS_W {
-        2
+/// Columns of the overview grid for a content width: 3 (two rows of three), 2 (three rows of
+/// two) on a narrow page.
+pub fn overview_columns(content_w: f32) -> usize {
+    if content_w >= OVERVIEW_3_COLS_W {
+        3
     } else {
-        1
+        2
     }
 }
 
@@ -1143,6 +1418,177 @@ mod tests {
     }
 
     #[test]
+    fn overview_cells_in_order_with_captions_and_tips() {
+        let mut d = detail();
+        d.facts
+            .insert(0, fact("2026-10-01", ProviderKind::Claude, "opus", 1, 0.0));
+        let k = kpis(&d, &UsageFilter::all());
+        let cells = overview_cells(Lang::En, &k, 0.5);
+        assert_eq!(
+            cells.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            [
+                "API-equivalent cost",
+                "Monthly projection",
+                "Tokens",
+                "Sessions",
+                "Cache hit rate",
+                "Active days"
+            ]
+        );
+        // A reliable change: the cost caption is the change, not the euros.
+        assert_eq!(cells[0].value, "$4.00");
+        assert_eq!(
+            cells[0].caption.as_deref(),
+            Some("\u{2197}\u{a0}+300.0% vs the previous 3 days")
+        );
+        assert_eq!(
+            cells[1].caption.as_deref(),
+            Some("At the pace of the last 3 days")
+        );
+        let tip = cells[1].tip.as_ref().expect("projection tip");
+        assert_eq!(tip.rows[1], ("Cost per active day".into(), "$2.00".into()));
+        assert_eq!(cells[2].value, "100");
+        assert_eq!(cells[2].caption.as_deref(), Some("50 input, 0 output"));
+        assert!(cells[2].tip.is_some(), "the tokens change is in the tip");
+        assert_eq!(cells[3].caption.as_deref(), Some("50 tokens / session"));
+        assert_eq!(cells[4].value, "50%");
+        assert_eq!(cells[4].caption.as_deref(), Some("50 read, 0 written"));
+        assert_eq!(cells[5].value, "2 / 3");
+        assert_eq!(cells[5].caption.as_deref(), Some("Streak 2 d, record 2 d"));
+        let pace = cells[5].tip.as_ref().expect("pace tip");
+        assert_eq!(
+            pace.rows[0],
+            ("Busiest day".into(), "Nov 10 · 60 tokens".into())
+        );
+        assert_eq!(pace.rows[2], ("Active time slots".into(), "2".into()));
+
+        // French; no reliable change: the euros instead, no tokens tip.
+        let k = kpis(&detail(), &UsageFilter::all());
+        let fr = overview_cells(Lang::Fr, &k, 0.5);
+        assert_eq!(fr[0].label, "Coût équivalent API");
+        assert_eq!(fr[0].value, "4,00 $");
+        assert_eq!(fr[0].caption.as_deref(), Some("2,00 €"));
+        assert_eq!(
+            fr[1].caption.as_deref(),
+            Some("Au rythme des 3 derniers jours")
+        );
+        assert_eq!(fr[2].caption.as_deref(), Some("50 en entrée, 0 en sortie"));
+        assert!(fr[2].tip.is_none());
+        assert_eq!(fr[5].caption.as_deref(), Some("Série 2 j, record 2 j"));
+    }
+
+    #[test]
+    fn overview_cells_without_usage() {
+        let k = kpis(&detail(), &UsageFilter::provider(ProviderKind::Glm));
+        let cells = overview_cells(Lang::En, &k, 0.92);
+        assert_eq!(cells.len(), 6);
+        assert_eq!(cells[0].value, "$0.00");
+        assert_eq!(cells[0].caption, None, "no euros for nothing");
+        assert_eq!(cells[3].value, "0");
+        assert_eq!(cells[3].caption, None);
+        assert_eq!(cells[4].value, format::DASH);
+        assert_eq!(cells[5].value, "0 / 3");
+        let pace = cells[5].tip.as_ref().expect("tip");
+        assert_eq!(pace.rows[0].1, format::DASH);
+        // Some tokens unpriced, nothing priced: the cost is unknown, not zero.
+        let mut d = detail();
+        d.facts = vec![UsageFact {
+            unpriced_tokens: 20,
+            ..fact("2026-11-11", ProviderKind::Codex, "gpt-x", 10, 0.0)
+        }];
+        let k = kpis(&d, &UsageFilter::all());
+        let cells = overview_cells(Lang::En, &k, 0.92);
+        assert_eq!(cells[0].value, format::DASH);
+        assert_eq!(cells[1].value, format::DASH);
+        // One day: the 24-hour wording.
+        let mut k = k;
+        k.period_days = 1;
+        assert_eq!(
+            overview_cells(Lang::En, &k, 1.0)[1].caption.as_deref(),
+            Some("At the pace of the last 24 hours")
+        );
+    }
+
+    #[test]
+    fn unpriced_line_names_three_models_then_a_count() {
+        let share = |model: &str, unpriced: u64| ModelShare {
+            provider: ProviderKind::Codex,
+            model: model.into(),
+            tokens: unpriced + 5,
+            cost_usd: 0.0,
+            unpriced_tokens: unpriced,
+            share: 0.0,
+        };
+        assert_eq!(unpriced_note(Lang::En, 0, &[share("a", 0)]), None);
+        let shares = vec![
+            share("priced", 0),
+            share("b", 10),
+            share("a", 30),
+            share("c", 20),
+            share("d", 5),
+            share("e", 1),
+        ];
+        assert_eq!(
+            unpriced_note(Lang::En, 49_100_000, &shares).as_deref(),
+            Some("49.1M tokens have no public price (a, c, b +2): costs are a lower bound.")
+        );
+        assert_eq!(
+            unpriced_note(Lang::Fr, 1_500, &shares[..3]).as_deref(),
+            Some(
+                "1,5\u{202f}k jetons n'ont pas de tarif public (a, b) : les coûts sont un minimum."
+            )
+        );
+        assert_eq!(
+            unpriced_note(Lang::En, 7, &[]).as_deref(),
+            Some("7 tokens have no public price: costs are a lower bound.")
+        );
+    }
+
+    #[test]
+    fn plan_row_texts() {
+        let o = |used: f64, paid: Option<f64>, lower_bound: bool, list_price: bool| PlanOutcome {
+            used_eur: used,
+            paid_eur: paid,
+            lower_bound,
+            list_price,
+        };
+        assert_eq!(
+            plan_outcome_text(Lang::En, &o(412.0, Some(128.75), false, false)),
+            ("€412.00 used · €128.75 paid".into(), Some("×3.2".into()))
+        );
+        // Below the plan price, list price, lower bound.
+        assert_eq!(
+            plan_outcome_text(Lang::En, &o(10.0, Some(20.0), true, true)),
+            (
+                "≥\u{a0}€10.00 used · ≈\u{a0}€20.00 paid".into(),
+                Some("≥ ×0.5".into())
+            )
+        );
+        assert_eq!(
+            plan_outcome_text(Lang::Fr, &o(0.0, Some(20.0), false, false)),
+            (
+                "0,00 € consommés · 20,00 € payés".into(),
+                Some("×0,0".into())
+            )
+        );
+        assert_eq!(
+            plan_outcome_text(Lang::Fr, &o(5.0, None, false, false)),
+            ("5,00 € consommés · aucun prix d'abonnement".into(), None)
+        );
+        assert_eq!(uncompared_caption(Lang::En, &[]), None);
+        assert_eq!(
+            uncompared_caption(Lang::En, &[ProviderKind::Cursor, ProviderKind::Grok]).as_deref(),
+            Some("Cursor, Grok keep no usage log on this PC, so their plans are not compared.")
+        );
+        assert_eq!(
+            uncompared_caption(Lang::Fr, &[ProviderKind::Copilot]).as_deref(),
+            Some(
+                "GitHub Copilot ne tient aucun journal d'utilisation sur ce PC : son abonnement n'est pas comparé."
+            )
+        );
+    }
+
+    #[test]
     fn chart_series_by_provider_model_and_sessions() {
         let d = detail();
         let mut ui = StatsUi::default();
@@ -1302,9 +1748,9 @@ mod tests {
         assert_eq!(Trend::of(-0.2), Trend::Down);
         assert_eq!(Trend::of(0.004), Trend::Flat);
         assert_eq!(Trend::Flat.arrow(), None);
-        assert_eq!(figure_columns(1120.0), 2);
-        assert_eq!(figure_columns(640.0), 2);
-        assert_eq!(figure_columns(639.0), 1);
+        assert_eq!(overview_columns(1120.0), 3);
+        assert_eq!(overview_columns(640.0), 3);
+        assert_eq!(overview_columns(639.0), 2);
         assert_eq!(heat_weeks(536.0), 41);
         assert_eq!(heat_weeks(5000.0), HEAT_COLS);
         assert_eq!(heat_weeks(10.0), 4);

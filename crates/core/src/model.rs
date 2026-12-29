@@ -755,7 +755,8 @@ impl AnalyticsSummary {
 // ---------------------------------------------------------------------------------------------
 
 /// Where the self-updater stands (see `codenotch_engine::update`). `manual`: the check was
-/// asked from the settings window (the UI then reports every outcome, not only news).
+/// asked from the settings window (the UI then reports the outcome: up to date or an error;
+/// a new version only shows as the Update button).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum UpdateState {
@@ -793,6 +794,12 @@ pub enum UpdateState {
     },
     /// Files swapped; the new version is starting and this process is about to quit.
     Installing {
+        version: String,
+    },
+    /// Hot-reload dev session only (`check_only`): the install the user asked for downloaded
+    /// and verified `version` in a throw-away folder, deleted since; nothing was installed.
+    /// Asking again runs the same dry run; a re-check goes back to `Available`.
+    DevDownloaded {
         version: String,
     },
     /// `message`: English i18n key or short technical reason.
@@ -998,6 +1005,10 @@ pub struct Snapshot {
     pub update: UpdateState,
     /// Last completed update check (unix secs), whatever its outcome.
     pub update_checked_at: Option<i64>,
+    /// The newer version on offer (or downloaded), kept while a re-check runs and after a
+    /// failed check or install, which [`UpdateState`] alone forgets; `None` when up to date or
+    /// not checked yet. Drives the settings sidebar's update button.
+    pub update_version: Option<String>,
     pub analytics: Option<AnalyticsSummary>,
     /// Engine clock when the snapshot was built (unix secs).
     pub now: i64,
@@ -1027,6 +1038,7 @@ impl Snapshot {
             game_mode: false,
             update: UpdateState::Idle,
             update_checked_at: None,
+            update_version: None,
             analytics: None,
             now,
             storage_error: None,

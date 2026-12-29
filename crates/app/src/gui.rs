@@ -161,7 +161,8 @@ fn own_hwnds(cx: &mut App) -> Vec<isize> {
 fn tray_command(event: TrayEvent, snapshot: &Snapshot) -> Command {
     match event {
         TrayEvent::RefreshAll => Command::Refresh(None),
-        TrayEvent::OpenSettings => Command::OpenSettings,
+        // "Update to …" opens the settings window, where the Update button is.
+        TrayEvent::OpenSettings | TrayEvent::OpenUpdate => Command::OpenSettings,
         // Same path as the Settings switch: the whole config, game mode flipped.
         TrayEvent::ToggleGameMode => {
             let mut config = snapshot.config.clone();
@@ -304,6 +305,7 @@ fn run_demo_commands(
             if let Some(u) = &updater {
                 demo.update = codenotch_core::UpdateState::Idle;
                 demo.update_checked_at = None;
+                demo.update_version = None;
                 u.idle(true);
             }
             let preview = demo.notch_accounts().first().map(|v| {
@@ -322,18 +324,17 @@ fn run_demo_commands(
                     DemoMsg::Update(codenotch_engine::update::Report::State {
                         state,
                         last_check,
+                        version,
                     }) => {
                         demo.update = state;
                         demo.update_checked_at = last_check;
+                        demo.update_version = version;
                         demo.now = codenotch_core::now_secs();
                         sink.emit(Event::SnapshotChanged(Box::new(demo.clone())));
                         continue;
                     }
                     DemoMsg::Update(codenotch_engine::update::Report::Restart) => {
                         sink.emit(Event::Quit);
-                        continue;
-                    }
-                    DemoMsg::Update(codenotch_engine::update::Report::NewVersion { .. }) => {
                         continue;
                     }
                 };
@@ -441,7 +442,9 @@ pub fn run(
     if let Some(err) = &storage_error {
         log::warn!("config: {}", codenotch_core::logging::redact(err));
     }
-    let welcome = !demo && config.needs_welcome();
+    // Not over a config that failed to load: the defaults would look like a first run, and
+    // finishing the welcome screen would replace the user's file.
+    let welcome = !demo && storage_error.is_none() && config.needs_welcome();
 
     Application::new()
         .with_assets(codenotch_ui_notch::Assets::new().with_fallback(crate::icon::Assets))
@@ -490,12 +493,20 @@ pub fn run(
                     toast: Some(Arc::new(codenotch_notify::WinToast::new())),
                     hook_exe: hook_exe(),
                     storage_error: storage_error.clone(),
+                    // Hot reload runs from a copy of the exes (`.dev\bin`) that the dev-build
+                    // guard does not recognise: check for updates there, never install (an asked
+                    // install is a dry run).
                     update: codenotch_engine::UpdateOptions {
-                        enabled: !launch.hot_reload,
+                        enabled: true,
+                        check_only: launch.hot_reload,
                         args: launch.args.clone(),
                         ..Default::default()
                     },
-                    ..EngineOptions::system(Arc::new(codenotch_platform::WinSystem))
+                    ..EngineOptions::system(if launch.hot_reload {
+                        Arc::new(DevSystem)
+                    } else {
+                        Arc::new(codenotch_platform::WinSystem)
+                    })
                 };
                 let engine = codenotch_engine::start(config.clone(), opts, (tx.clone(), rx), sink);
                 let mut s = shell.borrow_mut();
@@ -672,10 +683,13 @@ pub fn run(
                 .detach();
             }
 
-            // Clean shutdown, whichever way the app quits.
+            // Clean shutdown, whichever way the app quits. The settings window's debounced
+            // edits are sent first: windows are only dropped after this callback, once the
+            // engine is gone.
             {
                 let shell = shell.clone();
-                cx.on_app_quit(move |_cx| {
+                cx.on_app_quit(move |cx| {
+                    codenotch_ui_settings::flush_pending(cx);
                     shell.borrow_mut().shutdown();
                     async {}
                 })
@@ -688,19 +702,49 @@ pub fn run(
         });
 }
 
+/// Quit through the normal shutdown (settings flushed, engine stopped, config and state
+/// written) when the Bun reloader closes stdin (a rebuild, Ctrl+C in its terminal, or the
+/// reloader killed: its end of the pipe closes) or when Ctrl+C / Ctrl+Break reaches this
+/// process itself (the default handler would end it on the spot, losing unsaved state).
 fn quit_when_hot_reloader_disconnects(cx: &mut App) {
-    // The reloader closes stdin to use the normal app shutdown, including the engine flush.
+    codenotch_platform::console::catch_interrupts();
     let reader = std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     });
     cx.spawn(async move |cx| {
-        while !reader.is_finished() {
+        while !reader.is_finished() && !codenotch_platform::console::interrupted() {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
         }
-        let _ = reader.join();
+        if codenotch_platform::console::interrupted() {
+            log::info!("interrupted: quitting");
+        } else {
+            log::info!("hot reloader disconnected: quitting");
+        }
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// [`codenotch_platform::WinSystem`] for a hot-reload session, minus "Open at login": the Run
+/// value is shared with the installed app, and a dev copy must neither register itself there
+/// (Windows would start it at logon on the real data folder) nor delete the installed app's
+/// entry when its own setting differs. The setting is still saved in the dev data folder.
+struct DevSystem;
+
+impl codenotch_core::SystemActions for DevSystem {
+    fn open_url(&self, url: &str) -> codenotch_core::Result<()> {
+        codenotch_platform::WinSystem.open_url(url)
+    }
+    fn open_path(&self, path: &std::path::Path) -> codenotch_core::Result<()> {
+        codenotch_platform::WinSystem.open_path(path)
+    }
+    fn set_launch_at_startup(&self, enabled: bool) -> codenotch_core::Result<()> {
+        log::info!("hot reload: \"Open at login\" ({enabled}) not applied to this dev copy");
+        Ok(())
+    }
+    fn launch_at_startup(&self) -> bool {
+        false
+    }
 }

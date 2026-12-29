@@ -18,6 +18,9 @@ members = [
     "crates/app",
 ]
 default-members = ["crates/app"]
+# Vendored upstream GPUI (see vendor/gpui/CODENOTCH.md): built through [patch], not a member,
+# so fmt and clippy do not judge upstream code.
+exclude = ["vendor/gpui"]
 
 [workspace.package]
 version = "0.2.0"
@@ -88,6 +91,10 @@ gpui-component = "=0.5.0"
 
 # --- tests ---
 tempfile = "3"
+
+# CodeNotch: GPUI 0.2.2 with ClearType text and pixel-snapped SVGs on Windows.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
 
 # GPUI lays text out on the CPU every frame. Optimise dependencies in dev builds.
 [profile.dev]

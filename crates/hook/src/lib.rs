@@ -6,6 +6,11 @@
 //! `Paths::hook_token()`, then POSTs `event_path(event, ppid)` to 127.0.0.1 with a 300 ms
 //! connect / 700 ms I/O timeout. It never prints, never blocks Claude Code for long and always
 //! exits 0. It does not start CodeNotch when nothing listens.
+//!
+//! Before connecting it looks the port up in the IPv4 TCP listener table and stops there when
+//! nothing listens on 127.0.0.1 or 0.0.0.0: on Windows a connect to a closed loopback port is
+//! retried until the timeout, which would cost ~300 ms on every tool call while CodeNotch is
+//! closed. When the table cannot be read it connects as usual, so no event is lost to the check.
 
 use codenotch_core::hooks::{event_path, HookEvent, DEFAULT_PORT, MAX_PAYLOAD, TOKEN_HEADER};
 use codenotch_core::{Config, Paths};
@@ -106,6 +111,9 @@ pub fn send(
     token: Option<&str>,
     body: &[u8],
 ) -> std::io::Result<()> {
+    if listening(port) == Some(false) {
+        return Err(std::io::ErrorKind::ConnectionRefused.into());
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -115,6 +123,73 @@ pub fn send(
     let mut byte = [0u8; 1];
     let _ = stream.read(&mut byte)?;
     Ok(())
+}
+
+/// Whether a TCP listener on `port` would accept a connection to 127.0.0.1 (bound to 127.0.0.1
+/// or 0.0.0.0), from the IPv4 listener table. `None` when the table cannot be read.
+#[cfg(windows)]
+pub fn listening(port: u16) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    const AF_INET: u32 = 2;
+    // u32 elements: the table is a u32 count followed by rows of u32 fields.
+    let mut buf: Vec<u32> = Vec::new();
+    let mut size: u32 = 0;
+    // The table can grow between the size query and the read: retry a few times.
+    for _ in 0..4 {
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        // SAFETY: `ptr` is null with `size` 0, or `buf` holding `size` bytes.
+        let ret = unsafe {
+            GetExtendedTcpTable(ptr, &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        };
+        match ret {
+            NO_ERROR if !buf.is_empty() => {
+                let bytes = (buf.len() * 4).min(size as usize);
+                let row = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let head = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let count = (buf[0] as usize).min(bytes.saturating_sub(head) / row);
+                // SAFETY: `count` rows fit in the bytes written; `buf` is 4-byte aligned, as
+                // the all-u32 row is.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr()
+                            .cast::<u8>()
+                            .add(head)
+                            .cast::<MIB_TCPROW_OWNER_PID>(),
+                        count,
+                    )
+                };
+                return Some(rows.iter().any(|r| {
+                    // Port: network byte order in the low 16 bits. Address: network order bytes.
+                    let local_port = u16::from_be(r.dwLocalPort as u16);
+                    let addr = Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes());
+                    local_port == port && (addr == Ipv4Addr::LOCALHOST || addr.is_unspecified())
+                }));
+            }
+            // An empty table needs no buffer.
+            NO_ERROR => return Some(false),
+            ERROR_INSUFFICIENT_BUFFER => {
+                // Room for a few more rows than asked.
+                let want = size as usize + 8 * std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                buf = vec![0u32; want.div_ceil(4)];
+                size = (buf.len() * 4) as u32;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn listening(_port: u16) -> Option<bool> {
+    None
 }
 
 /// Shells that only wrap the hook command: the session's process is their parent.
@@ -270,7 +345,53 @@ mod tests {
             .port();
         let t0 = Instant::now();
         assert!(send(port, HookEvent::Ping, 0, None, b"").is_err());
+        // Well under the 300 ms connect timeout it used to wait for.
+        #[cfg(windows)]
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            t0.elapsed()
+        );
         assert!(t0.elapsed() < Duration::from_millis(1_500));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listener_table_sees_loopback_and_any_address() {
+        for ip in ["127.0.0.1", "0.0.0.0"] {
+            let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert_eq!(listening(port), Some(true), "{ip}");
+            drop(listener);
+            assert_eq!(listening(port), Some(false), "{ip}");
+        }
+        // Another loopback address does not take connections to 127.0.0.1.
+        if let Ok(other) = std::net::TcpListener::bind("127.0.0.2:0") {
+            assert_eq!(listening(other.local_addr().unwrap().port()), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_live_listener_still_gets_the_event() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.ends_with(b"{}") {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            got
+        });
+        send(port, HookEvent::Done, 7, Some("tok"), b"{}").unwrap();
+        let got = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(got.starts_with("POST /event?e=done&ppid=7 "), "{got}");
     }
 
     #[cfg(windows)]

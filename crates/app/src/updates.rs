@@ -4,20 +4,21 @@
 //! toast window near the notch (`codenotch_ui_notch::toast_host`). The decision of what to show
 //! for a state change is pure ([`plan`], unit tested); [`install`] wires it to the model.
 //!
-//! * a check from the settings button: "Checking…" → "Up to date" / the offer / an error;
-//! * a new version (automatic check, notify mode): "CodeNotch 1.1.0 is available" with
-//!   **Update** and **Notes** (once per version and session);
-//! * after **Update**: "Downloading… 42 %" → "Restarting…";
+//! * a check from the settings button: "Checking…" → "Up to date" / an error; when it finds a
+//!   version the loading toast just goes away;
+//! * a new version is never announced by a toast: the settings sidebar's Update button (and
+//!   the tray menu's "Update to …") show it, with its progress while it downloads;
+//! * after **Update**: "Restarting…", or the failure;
 //! * a forced update: a sticky, non-dismissable "Required update to 1.1.0… 42 %";
 //! * after the restart (`--updated-from=`): "Updated to 1.1.0".
 
 use crate::i18n::tf;
-use codenotch_core::model::{Command, UpdateState};
+use codenotch_core::model::UpdateState;
 use codenotch_core::Lang;
 use codenotch_ui_kit::toast::{ToastId, ToastKind, ToastOptions, Toaster};
 use codenotch_ui_kit::UiModel;
 use gpui::{App, Entity, WeakEntity};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -37,27 +38,18 @@ pub enum Plan {
     },
     Success(String),
     Error(String),
-    Offer {
-        version: String,
-        text: String,
-        notes_url: Option<String>,
-    },
-}
-
-/// What the controller remembers between states.
-#[derive(Debug, Default)]
-pub struct Memory {
-    /// Versions already offered this session (an automatic re-check does not offer again).
-    pub offered: Vec<String>,
-    /// The user pressed **Update**: progress and failures are shown.
-    pub install_requested: bool,
+    /// Take the update toast on screen away (a manual check found a version: its "Checking…"
+    /// is over, and the Update button says the rest).
+    Dismiss,
 }
 
 /// The toast for the change `prev` → `next`.
-pub fn plan(lang: Lang, prev: &UpdateState, next: &UpdateState, mem: &mut Memory) -> Plan {
+pub fn plan(lang: Lang, prev: &UpdateState, next: &UpdateState) -> Plan {
     let pct = |n: &u8| n.to_string();
     match next {
-        UpdateState::Idle | UpdateState::Ready { .. } => Plan::None,
+        UpdateState::Idle | UpdateState::Ready { .. } | UpdateState::DevDownloaded { .. } => {
+            Plan::None
+        }
         UpdateState::Checking { manual } => {
             if *manual {
                 Plan::Loading {
@@ -80,36 +72,21 @@ pub fn plan(lang: Lang, prev: &UpdateState, next: &UpdateState, mem: &mut Memory
             }
         }
         UpdateState::Available {
-            version,
-            notes_url,
-            forced,
-            manual,
-            ..
+            version, forced, ..
         } => {
             if *forced {
-                return Plan::Loading {
+                Plan::Loading {
                     text: tf(
                         lang,
                         "Required update to {version}…",
                         &[("version", version)],
                     ),
                     persistent: true,
-                };
-            }
-            if !*manual && mem.offered.contains(version) {
-                return Plan::None;
-            }
-            if !mem.offered.contains(version) {
-                mem.offered.push(version.clone());
-            }
-            Plan::Offer {
-                version: version.clone(),
-                text: tf(
-                    lang,
-                    "CodeNotch {version} is available",
-                    &[("version", version)],
-                ),
-                notes_url: notes_url.clone(),
+                }
+            } else if matches!(prev, UpdateState::Checking { manual: true }) {
+                Plan::Dismiss
+            } else {
+                Plan::None
             }
         }
         UpdateState::Downloading {
@@ -126,12 +103,8 @@ pub fn plan(lang: Lang, prev: &UpdateState, next: &UpdateState, mem: &mut Memory
                     ),
                     persistent: true,
                 }
-            } else if mem.install_requested {
-                Plan::Loading {
-                    text: tf(lang, "Downloading… {n}%", &[("n", &pct(progress))]),
-                    persistent: false,
-                }
             } else {
+                // Asked from the Update button: the button shows the progress.
                 Plan::None
             }
         }
@@ -146,10 +119,10 @@ pub fn plan(lang: Lang, prev: &UpdateState, next: &UpdateState, mem: &mut Memory
                     | UpdateState::Installing { .. }
                     | UpdateState::Ready { .. }
             );
-            if !(*manual || mem.install_requested || during_update) {
+            // `manual`: a check or an install the user asked for (the updater marks both).
+            if !(*manual || during_update) {
                 return Plan::None;
             }
-            mem.install_requested = false;
             let msg = codenotch_core::tr(lang, message);
             let key = if matches!(prev, UpdateState::Checking { .. }) {
                 "Could not check for updates: {msg}"
@@ -177,11 +150,8 @@ pub fn welcome(lang: Lang, updated_from: &str) -> Option<String> {
 struct Controller {
     model: Entity<UiModel>,
     last: UpdateState,
-    mem: Memory,
     /// The update toast on screen: its toaster and id.
     toast: Option<(WeakEntity<Toaster>, ToastId)>,
-    /// Set by the toast's **Update** button.
-    requested: Rc<Cell<bool>>,
 }
 
 impl Controller {
@@ -190,17 +160,14 @@ impl Controller {
             return;
         }
         let prev = std::mem::replace(&mut self.last, next.clone());
-        if self.requested.take() {
-            self.mem.install_requested = true;
-        }
         let lang = self.model.read(cx).snapshot.lang();
-        let p = plan(lang, &prev, &next, &mut self.mem);
+        let p = plan(lang, &prev, &next);
         self.show(p, cx);
     }
 
-    fn options(&self, p: Plan, lang: Lang) -> Option<ToastOptions> {
+    fn options(p: Plan) -> Option<ToastOptions> {
         Some(match p {
-            Plan::None => return None,
+            Plan::None | Plan::Dismiss => return None,
             Plan::Loading { text, persistent } => {
                 let o = ToastOptions::new(ToastKind::Loading, text).sticky();
                 if persistent {
@@ -211,32 +178,19 @@ impl Controller {
             }
             Plan::Success(text) => ToastOptions::new(ToastKind::Success, text).duration(RESULT_MS),
             Plan::Error(text) => ToastOptions::new(ToastKind::Error, text).duration(ERROR_MS),
-            Plan::Offer {
-                text, notes_url, ..
-            } => {
-                let model = self.model.clone();
-                let requested = self.requested.clone();
-                let mut o = ToastOptions::new(ToastKind::Blank, text).sticky().action(
-                    tf(lang, "Update", &[]),
-                    move |_, cx| {
-                        requested.set(true);
-                        model.read(cx).send(Command::InstallUpdate);
-                    },
-                );
-                if let Some(url) = notes_url {
-                    let model = self.model.clone();
-                    o = o.action(tf(lang, "Notes", &[]), move |_, cx| {
-                        model.read(cx).send(Command::OpenUrl(url.clone()));
-                    });
-                }
-                o
-            }
         })
     }
 
     fn show(&mut self, p: Plan, cx: &mut App) {
-        let lang = self.model.read(cx).snapshot.lang();
-        let Some(options) = self.options(p, lang) else {
+        if p == Plan::Dismiss {
+            if let Some((toaster, id)) = self.toast.take() {
+                if let Some(toaster) = toaster.upgrade() {
+                    toaster.update(cx, |t, cx| t.dismiss(id, cx));
+                }
+            }
+            return;
+        }
+        let Some(options) = Self::options(p) else {
             return;
         };
         let current = self
@@ -262,9 +216,7 @@ pub fn install(model: Entity<UiModel>, updated_from: Option<String>, cx: &mut Ap
     let controller = Rc::new(RefCell::new(Controller {
         model: model.clone(),
         last: initial,
-        mem: Memory::default(),
         toast: None,
-        requested: Rc::new(Cell::new(false)),
     }));
     {
         let controller = controller.clone();
@@ -309,11 +261,10 @@ mod tests {
 
     #[test]
     fn manual_check_shows_every_outcome() {
-        let mut m = Memory::default();
         let idle = UpdateState::Idle;
         let checking = UpdateState::Checking { manual: true };
         assert!(matches!(
-            plan(Lang::Fr, &idle, &checking, &mut m),
+            plan(Lang::Fr, &idle, &checking),
             Plan::Loading { ref text, persistent: false } if text == "Recherche de mises à jour…"
         ));
         let up = UpdateState::UpToDate {
@@ -321,95 +272,106 @@ mod tests {
             manual: true,
         };
         assert!(
-            matches!(plan(Lang::En, &checking, &up, &mut m), Plan::Success(t) if t.contains("up to date"))
+            matches!(plan(Lang::En, &checking, &up), Plan::Success(t) if t.contains("up to date"))
         );
         let failed = UpdateState::Failed {
             message: "No update information published yet.".into(),
             manual: true,
         };
         assert!(matches!(
-            plan(Lang::En, &checking, &failed, &mut m),
+            plan(Lang::En, &checking, &failed),
             Plan::Error(t) if t.starts_with("Could not check for updates")
         ));
-        // Automatic checks stay quiet unless there is news.
+        // Automatic checks stay quiet.
         let auto = UpdateState::Checking { manual: false };
-        assert_eq!(plan(Lang::En, &idle, &auto, &mut m), Plan::None);
+        assert_eq!(plan(Lang::En, &idle, &auto), Plan::None);
         let up_auto = UpdateState::UpToDate {
             checked_at: 0,
             manual: false,
         };
-        assert_eq!(plan(Lang::En, &auto, &up_auto, &mut m), Plan::None);
+        assert_eq!(plan(Lang::En, &auto, &up_auto), Plan::None);
         let failed_auto = UpdateState::Failed {
             message: "offline".into(),
             manual: false,
         };
-        assert_eq!(plan(Lang::En, &auto, &failed_auto, &mut m), Plan::None);
+        assert_eq!(plan(Lang::En, &auto, &failed_auto), Plan::None);
     }
 
+    /// No toast announces a version: a manual check that finds one only takes its "Checking…"
+    /// away; an automatic one shows nothing.
     #[test]
-    fn offers_once_per_version_unless_asked() {
-        let mut m = Memory::default();
-        let auto = UpdateState::Checking { manual: false };
-        let p = plan(Lang::Fr, &auto, &available("1.1.0", false, false), &mut m);
-        assert!(matches!(
-            p,
-            Plan::Offer { ref text, ref notes_url, .. }
-                if text == "CodeNotch 1.1.0 est disponible" && notes_url.is_some()
-        ));
+    fn a_new_version_is_never_offered_by_a_toast() {
+        let manual = UpdateState::Checking { manual: true };
         assert_eq!(
-            plan(Lang::En, &auto, &available("1.1.0", false, false), &mut m),
-            Plan::None
+            plan(Lang::En, &manual, &available("1.1.0", false, true)),
+            Plan::Dismiss
         );
-        assert!(matches!(
-            plan(Lang::En, &auto, &available("1.1.0", false, true), &mut m),
-            Plan::Offer { .. }
-        ));
-        assert!(matches!(
-            plan(Lang::En, &auto, &available("1.2.0", false, false), &mut m),
-            Plan::Offer { .. }
-        ));
+        let auto = UpdateState::Checking { manual: false };
+        for prev in [UpdateState::Idle, auto] {
+            assert_eq!(
+                plan(Lang::En, &prev, &available("1.1.0", false, false)),
+                Plan::None
+            );
+        }
     }
 
+    /// An install from the sidebar button shows its progress in the button only; then
+    /// "Restarting…", or its failure (the updater marks it `manual`).
     #[test]
-    fn requested_install_shows_progress_and_restart() {
-        let mut m = Memory::default();
+    fn requested_install_shows_restart_and_failures_only() {
         let dl = |n| UpdateState::Downloading {
             version: "1.1.0".into(),
             progress: n,
             forced: false,
         };
-        // Background download (auto mode): silent.
         assert_eq!(
-            plan(Lang::En, &UpdateState::Idle, &dl(10), &mut m),
+            plan(Lang::En, &available("1.1.0", false, false), &dl(0)),
             Plan::None
         );
-        m.install_requested = true;
-        assert!(matches!(
-            plan(Lang::Fr, &dl(10), &dl(42), &mut m),
-            Plan::Loading { ref text, persistent: false } if text == "Téléchargement… 42 %"
-        ));
+        assert_eq!(plan(Lang::En, &dl(10), &dl(42)), Plan::None);
         let installing = UpdateState::Installing {
             version: "1.1.0".into(),
         };
         assert!(matches!(
-            plan(Lang::Fr, &dl(100), &installing, &mut m),
+            plan(Lang::Fr, &dl(100), &installing),
             Plan::Loading { ref text, persistent: true } if text == "Redémarrage…"
         ));
-        let failed = UpdateState::Failed {
+        let broken = UpdateState::Failed {
             message: "The update package is not valid.".into(),
-            manual: false,
+            manual: true,
         };
-        assert!(
-            matches!(plan(Lang::En, &dl(100), &failed, &mut m), Plan::Error(t) if t.starts_with("Update failed"))
-        );
-        assert!(!m.install_requested, "reset after a failure");
+        assert!(matches!(
+            plan(Lang::En, &dl(40), &broken),
+            Plan::Error(t) if t == "Update failed: The update package is not valid."
+        ));
+        let refused = UpdateState::Failed {
+            message: "Self-update is off for development builds.".into(),
+            manual: true,
+        };
+        assert!(matches!(
+            plan(Lang::En, &available("1.1.0", false, false), &refused),
+            Plan::Error(t) if t.starts_with("Update failed")
+        ));
+    }
+
+    /// Hot reload: the dry run of an asked install ends without a toast.
+    #[test]
+    fn a_dev_dry_run_ends_quietly() {
+        let dl = UpdateState::Downloading {
+            version: "1.1.0".into(),
+            progress: 100,
+            forced: false,
+        };
+        let done = UpdateState::DevDownloaded {
+            version: "1.1.0".into(),
+        };
+        assert_eq!(plan(Lang::En, &dl, &done), Plan::None);
     }
 
     #[test]
     fn forced_update_is_sticky_and_not_dismissable() {
-        let mut m = Memory::default();
         assert!(matches!(
-            plan(Lang::Fr, &UpdateState::Idle, &available("2.0.0", true, false), &mut m),
+            plan(Lang::Fr, &UpdateState::Idle, &available("2.0.0", true, false)),
             Plan::Loading { ref text, persistent: true } if text == "Mise à jour obligatoire vers 2.0.0…"
         ));
         let dl = UpdateState::Downloading {
@@ -418,7 +380,7 @@ mod tests {
             forced: true,
         };
         assert!(matches!(
-            plan(Lang::En, &available("2.0.0", true, false), &dl, &mut m),
+            plan(Lang::En, &available("2.0.0", true, false), &dl),
             Plan::Loading { ref text, persistent: true } if text == "Required update to 2.0.0… 7%"
         ));
     }

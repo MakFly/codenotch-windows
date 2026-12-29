@@ -55,8 +55,14 @@ pub static FR: &[(&str, &str)] = &[
         "Limité, nouvel essai dans {n} s",
     ),
     // --- Teams sync (notices and status) ---
-    ("Turn on Team sync first.", "Activez d'abord la synchronisation d'équipe."),
-    ("Detach this device first.", "Détachez d'abord cet appareil."),
+    (
+        "Turn on Team sync first.",
+        "Activez d'abord la synchronisation d'équipe.",
+    ),
+    (
+        "Detach this device first.",
+        "Détachez d'abord cet appareil.",
+    ),
     (
         "Read the invite again before connecting.",
         "Relisez l'invitation avant de vous connecter.",
@@ -66,8 +72,14 @@ pub static FR: &[(&str, &str)] = &[
         "Cet appareil n'est connecté à aucune équipe.",
     ),
     ("Connected to the team.", "Connecté à l'équipe."),
-    ("Device detached from the team.", "Appareil détaché de l'équipe."),
-    ("Declaration sent to the team.", "Déclaration envoyée à l'équipe."),
+    (
+        "Device detached from the team.",
+        "Appareil détaché de l'équipe.",
+    ),
+    (
+        "Declaration sent to the team.",
+        "Déclaration envoyée à l'équipe.",
+    ),
     (
         "Your data on the team server is being erased.",
         "Vos données sur le serveur de l'équipe sont en cours d'effacement.",
@@ -76,7 +88,10 @@ pub static FR: &[(&str, &str)] = &[
         "Set the Teams server address first.",
         "Renseignez d'abord l'adresse du serveur Teams.",
     ),
-    ("Invalid Teams server address.", "Adresse du serveur Teams invalide."),
+    (
+        "Invalid Teams server address.",
+        "Adresse du serveur Teams invalide.",
+    ),
     (
         "This invite link is for another server.",
         "Ce lien d'invitation vise un autre serveur.",
@@ -94,7 +109,10 @@ pub static FR: &[(&str, &str)] = &[
         "The Teams server could not handle the request.",
         "Le serveur Teams n'a pas pu traiter la demande.",
     ),
-    ("Check the account and the price.", "Vérifiez le compte et le prix."),
+    (
+        "Check the account and the price.",
+        "Vérifiez le compte et le prix.",
+    ),
     (
         "The device token could not be saved.",
         "Le jeton de l'appareil n'a pas pu être enregistré.",
@@ -107,8 +125,14 @@ pub static FR: &[(&str, &str)] = &[
         "The Teams server address changed. Detach this device to pair again.",
         "L'adresse du serveur Teams a changé. Détachez cet appareil pour l'appairer de nouveau.",
     ),
-    ("Device revoked by the team", "Appareil révoqué par l'équipe"),
-    ("Sync paused, retrying", "Synchronisation en pause, nouvel essai"),
+    (
+        "Device revoked by the team",
+        "Appareil révoqué par l'équipe",
+    ),
+    (
+        "Sync paused, retrying",
+        "Synchronisation en pause, nouvel essai",
+    ),
     (
         "Update CodeNotch to keep syncing",
         "Mettez CodeNotch à jour pour continuer la synchronisation",
@@ -124,15 +148,6 @@ pub static FR: &[(&str, &str)] = &[
     (
         "Cannot save Teams sync data",
         "Impossible d'enregistrer les données de synchronisation d'équipe",
-    ),
-    // --- update notification ---
-    (
-        "CodeNotch {version} is available",
-        "CodeNotch {version} est disponible",
-    ),
-    (
-        "Open CodeNotch to install it.",
-        "Ouvrez CodeNotch pour l'installer.",
     ),
     // --- update reasons (UpdateState::Failed) ---
     (
@@ -160,8 +175,8 @@ pub static FR: &[(&str, &str)] = &[
         "Le paquet de mise à jour n'est pas valide.",
     ),
     (
-        "Self-update is off for development builds (running from a target folder).",
-        "La mise à jour automatique est désactivée pour les builds de développement (lancé depuis un dossier target).",
+        "Self-update is off for development builds.",
+        "La mise à jour automatique est désactivée pour les builds de développement.",
     ),
     (
         "The install folder cannot be found.",

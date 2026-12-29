@@ -1,13 +1,24 @@
 //! API price table (USD per million tokens) and model-id matching.
 //!
 //! # Built-in table
-//! [`BUILTIN`] lists Anthropic first-party API list prices as documented on **2026-11-03**
-//! (Claude) and OpenAI standard-tier list prices for the models Codex has used up to the
-//! GPT-5.2 line (o3 / o4-mini / GPT-4.1 / codex-mini, GPT-5, 5.1, 5.2 and their Codex variants,
-//! GPT-5 pro). Newer OpenAI models seen in Codex rollouts (for example the GPT-6 line) have no
-//! built-in price: their tokens are reported as *unpriced* until `pricing.json` gives one.
-//! Long-context and fast-mode premiums are not modelled (a `speed: "fast"` Claude turn is
-//! recorded under `<model>-fast`, which has no built-in price).
+//! [`BUILTIN`] lists Anthropic first-party API list prices and OpenAI standard-tier list prices
+//! (short context), as documented on **2026-12-29** (platform.claude.com/docs/en/about-claude/pricing,
+//! developers.openai.com/api/docs/pricing): Claude models, and the OpenAI models Codex has used
+//! (o3 / o4-mini / GPT-4.1 / codex-mini, GPT-5 to GPT-5.6, the GPT-6 line and their Codex,
+//! mini, nano and pro variants). A model missing from the table has no price: its tokens are
+//! reported as *unpriced* (never priced at 0) until `pricing.json` gives one.
+//!
+//! Cache writes: Anthropic charges 1.25 × input for 5-minute writes and 2 × input for 1-hour
+//! writes. OpenAI's GPT-5.6 and GPT-6 models charge 1.25 × input for 30-minute writes (the
+//! `cacheWrite` slot) and 2.5 × input for 12-hour writes (the `cacheWrite1h` slot); Codex
+//! rollouts do not say which TTL a write used, so every Codex cache write is priced at the
+//! 30-minute rate (a lower bound when 12-hour writes were made). GPT-5.5 and older have no
+//! write premium.
+//!
+//! Not modelled: long-context premiums (Claude Haiku 5.5 above 100K tokens; OpenAI requests
+//! above 272K input tokens, billed at 2 × input and 1.5 × output for the whole request) and
+//! fast mode (a `speed: "fast"` Claude turn is recorded under `<model>-fast`, which has no
+//! built-in price). Costs of such requests are therefore understated.
 //!
 //! # `pricing.json` (optional, `<data dir>\pricing.json`)
 //! Overrides and extends the built-in table. Format:
@@ -15,7 +26,7 @@
 //! ```json
 //! {
 //!   "models": {
-//!     "gpt-6-luna":      { "input": 1.25, "output": 10.0, "cacheRead": 0.125, "cacheWrite": 1.25 },
+//!     "gpt-7-nova":      { "input": 1.25, "output": 10.0, "cacheRead": 0.125, "cacheWrite": 1.25 },
 //!     "claude-opus-5-5": { "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0, "cacheWrite1h": 8.0 },
 //!     "claude-opus-4-1": null
 //!   }
@@ -44,7 +55,7 @@ use crate::ModelPrice;
 pub struct Rates {
     /// Input, output, cache read and 5-minute cache write.
     pub base: ModelPrice,
-    /// 1-hour cache write (Anthropic: 2 × input).
+    /// 1-hour cache write (Anthropic: 2 × input; OpenAI's 12-hour write: 2.5 × input).
     pub cache_write_1h: f64,
 }
 
@@ -80,14 +91,23 @@ const fn anthropic(input: f64, output: f64, read_multiple: f64) -> Rates {
     )
 }
 
-/// OpenAI rate card: cached input at the given price, no cache-write premium.
+/// OpenAI rate card: cached input at the given price, no cache-write premium (GPT-5.5 and
+/// older).
 const fn openai(input: f64, output: f64, cached: f64) -> Rates {
     Rates::new(input, output, cached, input, input)
 }
 
+/// OpenAI rate card with paid cache writes (GPT-5.6 and the GPT-6 line): 30-minute writes at
+/// 1.25 × input (the `cache_write` slot), 12-hour writes at 2.5 × input (the 1-hour slot).
+const fn openai_writes(input: f64, output: f64, cached: f64) -> Rates {
+    Rates::new(input, output, cached, input * 1.25, input * 2.5)
+}
+
 /// Built-in prices, keyed by normalised model id (see module docs for sources and dates).
 pub const BUILTIN: &[(&str, Rates)] = &[
-    // --- Anthropic (first-party API list prices, cached 2026-11-03) ---
+    // --- Anthropic (first-party API list prices, read 2026-12-29) ---
+    ("claude-opus-5-6", anthropic(4.0, 20.0, 0.05)),
+    ("claude-sonnet-5-6", anthropic(2.0, 10.0, 0.05)),
     ("claude-fable-5-2", anthropic(8.0, 40.0, 0.025)),
     ("claude-mythos-5-2", anthropic(8.0, 40.0, 0.025)),
     ("claude-fable-5-1", anthropic(10.0, 50.0, 0.025)),
@@ -112,7 +132,27 @@ pub const BUILTIN: &[(&str, Rates)] = &[
     ("claude-haiku-5-5", anthropic(0.10, 0.50, 0.1)),
     ("claude-haiku-4-5", anthropic(1.0, 5.0, 0.1)),
     ("claude-3-5-haiku", anthropic(0.80, 4.0, 0.1)),
-    // --- OpenAI (standard-tier list prices, 2025) ---
+    // --- OpenAI (standard-tier list prices, short context, read 2026-12-29) ---
+    ("gpt-6.3-astra", openai_writes(8.0, 40.0, 0.40)),
+    ("gpt-6.2-astra", openai_writes(8.0, 40.0, 0.40)),
+    ("gpt-6.2-sol", openai_writes(2.0, 10.0, 0.10)),
+    ("gpt-6.1-sol", openai_writes(2.0, 10.0, 0.10)),
+    ("gpt-6.1-terra", openai_writes(1.0, 5.0, 0.05)),
+    ("gpt-6-astra", openai_writes(10.0, 50.0, 1.0)),
+    ("gpt-6-sol", openai_writes(2.0, 10.0, 0.20)),
+    ("gpt-6-luna", openai_writes(0.10, 0.50, 0.01)),
+    ("gpt-5.6-sol", openai_writes(5.0, 30.0, 0.50)),
+    ("gpt-5.6-terra", openai_writes(2.0, 12.0, 0.20)),
+    ("gpt-5.6-luna", openai_writes(0.20, 1.20, 0.02)),
+    ("gpt-5.5", openai(5.0, 30.0, 0.50)),
+    // No cached-input discount.
+    ("gpt-5.5-pro", openai(30.0, 180.0, 30.0)),
+    ("gpt-5.4", openai(2.50, 15.0, 0.25)),
+    ("gpt-5.4-mini", openai(0.75, 4.50, 0.075)),
+    ("gpt-5.4-nano", openai(0.20, 1.25, 0.02)),
+    // No cached-input discount.
+    ("gpt-5.4-pro", openai(30.0, 180.0, 30.0)),
+    ("gpt-5.3-codex", openai(1.75, 14.0, 0.175)),
     ("o3", openai(2.0, 8.0, 0.5)),
     ("o4-mini", openai(1.10, 4.40, 0.275)),
     ("codex-mini-latest", openai(1.50, 6.0, 0.375)),
@@ -331,7 +371,8 @@ mod tests {
             builtin_rates("gpt-5.2-codex").map(|r| r.base.cache_read),
             Some(0.175)
         );
-        assert_eq!(builtin_rates("gpt-6-luna"), None);
+        assert_eq!(builtin_rates("gpt-7-nova"), None);
+        assert_eq!(builtin_rates("gpt-6-luna-x"), None);
         assert_eq!(builtin_rates("claude-opus-5-5-fast"), None);
         assert_eq!(
             builtin_rates("claude-opus-5-5-20261001").map(|r| r.base.input),
@@ -354,14 +395,14 @@ mod tests {
     fn overrides_add_replace_and_remove() {
         let t = PriceTable::parse(
             r#"{"models":{
-                "gpt-6-luna":{"input":1,"output":8,"cacheRead":0.1,"cacheWrite":1},
+                "gpt-7-nova":{"input":1,"output":8,"cacheRead":0.1,"cacheWrite":1},
                 "claude-opus-5-5":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75,"cache_write_1h":6},
                 "claude-opus-4-1":null,
                 "half":{"input":1,"output":2}
             }}"#,
         );
-        assert_eq!(t.rates("gpt-6-luna").map(|r| r.base.output), Some(8.0));
-        assert_eq!(t.rates("gpt-6-luna").map(|r| r.cache_write_1h), Some(1.0));
+        assert_eq!(t.rates("gpt-7-nova").map(|r| r.base.output), Some(8.0));
+        assert_eq!(t.rates("gpt-7-nova").map(|r| r.cache_write_1h), Some(1.0));
         assert_eq!(
             t.rates("claude-opus-5-5").map(|r| r.cache_write_1h),
             Some(6.0)
@@ -370,6 +411,45 @@ mod tests {
         assert_eq!(t.rates("half"), None);
         assert!(t.rates("claude-haiku-4-5").is_some());
         assert_eq!(t.override_count(), 3);
+    }
+
+    #[test]
+    fn prices_read_on_2026_12_29() {
+        let r = |m: &str| builtin_rates(m).unwrap_or_else(|| panic!("{m} priced"));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // Claude 5.6: reads at 0.05 × input, writes 1.25 × / 2 ×.
+        let o = r("claude-opus-5-6");
+        assert!(close(o.base.input, 4.0) && close(o.base.output, 20.0));
+        assert!(close(o.base.cache_read, 0.2) && close(o.base.cache_write, 5.0));
+        assert!(close(o.cache_write_1h, 8.0));
+        let s = r("claude-sonnet-5-6-20261201");
+        assert!(close(s.base.cache_read, 0.1) && close(s.base.output, 10.0));
+        // GPT-5.6 / 6.x: writes 1.25 × input (30 min) and 2.5 × input (12 h).
+        let a = r("gpt-6.3-astra");
+        assert!(close(a.base.input, 8.0) && close(a.base.output, 40.0));
+        assert!(close(a.base.cache_read, 0.40));
+        assert!(close(a.base.cache_write, 10.0) && close(a.cache_write_1h, 20.0));
+        let l = r("gpt-6-luna");
+        assert!(close(l.base.cache_read, 0.01) && close(l.base.cache_write, 0.125));
+        assert!(close(l.cache_write_1h, 0.25));
+        assert!(close(r("gpt-5.6-terra").cache_write_1h, 5.0));
+        // GPT-5.5 and older: no write premium.
+        let g = r("gpt-5.5");
+        assert!(close(g.base.cache_write, 5.0) && close(g.cache_write_1h, 5.0));
+        assert!(close(r("gpt-5.4-mini").base.cache_read, 0.075));
+        assert!(close(r("gpt-5.3-codex").base.output, 14.0));
+        // Pro models: cached input at the input price.
+        for m in ["gpt-5.5-pro", "gpt-5.4-pro"] {
+            let p = r(m);
+            assert!(close(p.base.input, 30.0) && close(p.base.output, 180.0));
+            assert!(close(p.base.cache_read, 30.0));
+        }
+        // Every id is listed once.
+        let mut ids: Vec<&str> = BUILTIN.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate id in BUILTIN");
     }
 
     #[test]

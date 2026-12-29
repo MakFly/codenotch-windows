@@ -22,7 +22,9 @@ pub mod version;
 pub mod zip;
 
 pub use manifest::{Asset, Manifest, Offer, Outcome};
-pub use service::{relaunch_args, spawn_relaunch, Relaunch, Report, Updater, UpdaterSetup};
+pub use service::{
+    relaunch_args, spawn_relaunch, Backoff, Relaunch, Report, Updater, UpdaterSetup,
+};
 pub use swap::Retry;
 pub use version::Version;
 
@@ -49,8 +51,10 @@ pub(crate) const MSG_NO_PACKAGE: &str = "No Windows package in the update inform
 pub(crate) const MSG_DOWNLOAD_SIZE: &str = "The download does not have the expected size.";
 pub(crate) const MSG_CHECKSUM: &str = "The download is corrupted (checksum mismatch).";
 pub(crate) const MSG_BAD_PACKAGE: &str = "The update package is not valid.";
-pub(crate) const MSG_DEV_BUILD: &str =
-    "Self-update is off for development builds (running from a target folder).";
+/// Refusal to replace an exe running from a cargo `target\` folder (unless
+/// [`ALLOW_DEV_ENV`]). A hot-reload session (`UpdaterSetup::check_only`) is not refused: its
+/// install is a dry run.
+pub(crate) const MSG_DEV_BUILD: &str = "Self-update is off for development builds.";
 pub(crate) const MSG_NO_INSTALL_DIR: &str = "The install folder cannot be found.";
 pub(crate) const MSG_INSTALL_FAILED: &str =
     "The update could not be installed; the current version was kept.";

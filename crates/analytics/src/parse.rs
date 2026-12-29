@@ -276,8 +276,10 @@ struct CodexUsage {
 
 /// Bucket tokens for the step from cumulative total `prev` to `next`.
 ///
-/// Codex `input_tokens` includes cached input, so uncached input = input − cached and cached
-/// input is priced as a cache read. A total that went *down* (counter restarted) counts the
+/// Codex `input_tokens` includes cached input and cache writes: the bucket keeps input − cached
+/// (cached input is priced as a cache read) and `cache_write` beside it; the writes are taken
+/// out of `input` when the buckets are read (`Bucket::counted_tokens`), so cache files written
+/// before that rule count right too. A total that went *down* (counter restarted) counts the
 /// new total from zero.
 pub fn codex_delta(prev: Option<CodexTotal>, next: CodexTotal) -> Tokens {
     let base = match prev {

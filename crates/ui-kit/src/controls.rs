@@ -68,10 +68,10 @@ pub fn segmented(
         })
 }
 
-/// Push our tokens into gpui-component's global theme so its text box and slider look like
-/// shadcn/ui controls (8 px radius, `input` border, `ring` border when focused, primary slider
-/// range with a background-coloured thumb, no shadow). Call after [`crate::init`] and whenever
-/// the theme flips.
+/// Push our tokens into gpui-component's global theme so its text box and slider belong to the
+/// app's control family (8 px radius, `input` border, primary border when focused, blue
+/// slider range with a white thumb, no shadow). Call after [`crate::init`] and whenever the
+/// theme flips.
 ///
 /// `colors.background` is both the text box fill and `Root`'s background; the settings view
 /// paints its own opaque window background over `Root`, so the translucent control fill is fine.
@@ -98,9 +98,13 @@ pub fn apply_component_theme(theme: &Theme, window: Option<&mut Window>, cx: &mu
     // Focused text box: `ring` border; the 3 px translucent ring around it is drawn by the caller.
     t.colors.ring = theme.ring;
     t.colors.caret = theme.foreground;
-    t.colors.selection = theme.primary.opacity(0.2);
+    t.colors.selection = theme.primary.opacity(0.28);
     t.colors.slider_bar = theme.primary;
-    t.colors.slider_thumb = theme.background;
+    t.colors.slider_thumb = if theme.dark {
+        theme.foreground
+    } else {
+        theme.card
+    };
     t.radius = gpui::px(8.);
     t.shadow = false;
     t.font_family = theme.fonts.text.into();

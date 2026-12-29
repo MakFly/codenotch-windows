@@ -42,6 +42,50 @@ pub static FR: &[(&str, &str)] = &[
     ("Refreshing statistics…", "Actualisation des statistiques…"),
     ("Statistics updated", "Statistiques actualisées"),
     ("Toggle sidebar (Ctrl+B)", "Afficher ou masquer la barre latérale (Ctrl+B)"),
+    // --- accounts heading and rows ---
+    ("{name} runs out {when}", "{name} sera épuisé {when}"),
+    ("{name} has reached its limit", "{name} a atteint sa limite"),
+    ("It resets {when}.", "Réinitialisation {when}."),
+    (
+        "Then {d} without quota until it resets.",
+        "Puis {d} sans quota jusqu'à la réinitialisation.",
+    ),
+    (
+        "One other account also runs out before its reset.",
+        "Un autre compte sera aussi épuisé avant sa réinitialisation.",
+    ),
+    (
+        "{n} other accounts also run out before their reset.",
+        "{n} autres comptes seront aussi épuisés avant leur réinitialisation.",
+    ),
+    (
+        "No account runs out before its reset",
+        "Aucun compte ne sera épuisé avant sa réinitialisation",
+    ),
+    ("{p}% used", "{p} % utilisés"),
+    // --- analytics heading ---
+    (
+        "{used} worth of API use for {paid} paid",
+        "{used} d'usage API pour {paid} payés",
+    ),
+    (
+        "{ratio} the plan price over the last {n} days: the plan pays off.",
+        "{ratio} le prix des abonnements sur les {n} derniers jours : l'abonnement est rentabilisé.",
+    ),
+    (
+        "{ratio} the plan price over the last {n} days: below the plan price.",
+        "{ratio} le prix des abonnements sur les {n} derniers jours : en dessous du prix de l'abonnement.",
+    ),
+    ("Change vs the previous {n} days", "Évolution vs les {n} jours précédents"),
+    (
+        "{amount} worth of API use in the last 24 hours",
+        "{amount} d'usage API sur les dernières 24 heures",
+    ),
+    (
+        "{amount} worth of API use in the last {n} days",
+        "{amount} d'usage API sur les {n} derniers jours",
+    ),
+    ("{p}% left", "{p} % restants"),
     // --- refusals / validation ---
     ("This account no longer exists", "Ce compte n'existe plus"),
     ("Only custom endpoints can be removed", "Seuls les points d'accès personnalisés peuvent être supprimés"),
@@ -62,14 +106,25 @@ pub static FR: &[(&str, &str)] = &[
     ("Version {v} is required", "La version {v} est obligatoire"),
     ("Downloading version {v}… {n}%", "Téléchargement de la version {v}… {n} %"),
     ("Version {v} is ready to install", "La version {v} est prête à être installée"),
+    // The sidebar's update button. "Update" is the noun here (core has the verb).
+    ("Update", "Mise à jour"),
+    ("Version {v} available", "Version {v} disponible"),
+    ("Version {v} ready to install", "Version {v} prête à installer"),
+    (
+        "Downloaded, not installed (dev mode)",
+        "Téléchargée, non installée (mode dev)",
+    ),
+    ("Downloading…", "Téléchargement…"),
+    ("{n}%", "{n} %"),
+    ("Restarting…", "Redémarrage…"),
     ("Update failed: {msg}", "Échec de la mise à jour : {msg}"),
     ("hidden from the notch", "masqué sur l'encoche"),
     ("Hooks installed", "Hooks installés"),
     ("Hooks not installed", "Hooks non installés"),
     // --- accounts page ---
     (
-        "Enabled accounts appear on the notch in this order. Drag a card by its handle on the left, or use Move up / Move down in its … menu, to reorder them. Accounts of one provider stay together.",
-        "Les comptes activés apparaissent sur l'encoche dans cet ordre. Faire glisser une carte par sa poignée à gauche, ou utiliser Monter / Descendre dans son menu …, pour les réordonner. Les comptes d'un même fournisseur restent groupés.",
+        "The notch shows enabled accounts in this order. Drag a row by its handle, or use Move up / Move down in its menu.",
+        "L'encoche affiche les comptes activés dans cet ordre. Faire glisser une ligne par sa poignée, ou utiliser Monter / Descendre dans son menu.",
     ),
     ("Hide from notch", "Masquer sur l'encoche"),
     ("Show on notch", "Afficher sur l'encoche"),
@@ -184,19 +239,10 @@ pub static FR: &[(&str, &str)] = &[
     // --- analytics page ---
     ("Reading the local transcripts…", "Lecture des transcriptions locales…"),
     (
-        "Press Refresh to read the Claude Code and Codex transcripts on this PC. Nothing leaves your computer.",
-        "Cliquer sur Actualiser pour lire les transcriptions Claude Code et Codex de ce PC. Rien ne quitte l'ordinateur.",
-    ),
-    ("No usage in the last {n} days.", "Aucune consommation sur les {n} derniers jours."),
-    (
         "These figures cover the last {n} days. Press Refresh to recompute.",
         "Ces chiffres portent sur les {n} derniers jours. Cliquer sur Actualiser pour recalculer.",
     ),
     ("API-equivalent cost", "Coût équivalent API"),
-    (
-        "{n} tokens from models without a known price are not in the costs.",
-        "{n} jetons de modèles sans tarif connu ne sont pas comptés dans les coûts.",
-    ),
     ("no price", "sans tarif"),
     ("Analytics could not be computed: {msg}", "Statistiques impossibles à calculer : {msg}"),
     ("{tokens} tokens", "{tokens} jetons"),
@@ -206,11 +252,7 @@ pub static FR: &[(&str, &str)] = &[
     ("All models", "Tous les modèles"),
     ("Press Refresh to load the detailed statistics.", "Cliquer sur Actualiser pour charger les statistiques détaillées."),
     ("vs the previous {n} days", "vs les {n} jours précédents"),
-    ("{eur} per month", "{eur} par mois"),
     ("At the pace of the last {n} days", "Au rythme des {n} derniers jours"),
-    ("The plan pays off", "L'abonnement est rentabilisé"),
-    ("Below the plan price", "En dessous du prix de l'abonnement"),
-    ("No plan price yet", "Aucun prix d'abonnement"),
     ("Cache hit rate", "Taux de cache"),
     ("Sessions", "Sessions"),
     ("{tokens} tokens / session", "{tokens} jetons / session"),
@@ -218,28 +260,15 @@ pub static FR: &[(&str, &str)] = &[
     ("Pace", "Rythme"),
     ("{tokens} / h", "{tokens} / h"),
     ("Monthly projection", "Projection mensuelle"),
-    ("Last 24 hours", "Dernières 24 heures"),
     ("{input} input, {output} output", "{input} en entrée, {output} en sortie"),
     ("{read} read, {write} written", "{read} en lecture, {write} en écriture"),
-    ("Plan, same period", "Abonnement, même période"),
-    ("Above ×1, the plan pays off", "Au-delà de ×1, l'abonnement est rentable"),
-    ("API-equivalent cost vs plan price", "Coût équivalent API / prix de l'abonnement"),
-    ("Plans are per provider", "Les abonnements sont par fournisseur"),
-    ("Set a plan price below", "Renseigner un prix d'abonnement ci-dessous"),
     ("Busiest day", "Jour le plus chargé"),
-    ("peak around {h}:00", "pointe vers {h} h"),
-    // --- statistics summary: paid vs used ---
-    ("Paid", "Payé"),
-    ("Used", "Consommé"),
-    ("{amount} at public API prices", "{amount} au tarif public de l'API"),
-    ("{n} tokens without a price", "{n} jetons sans tarif"),
     ("Estimated from public list prices", "Estimation au prix catalogue public"),
     ("Plans without a price of yours", "Abonnements sans prix saisi"),
     ("list price, {date}", "prix catalogue, {date}"),
     ("To leave a plan out", "Pour exclure un abonnement"),
     ("enter 0", "saisir 0"),
     ("Active days", "Jours actifs"),
-    ("streak {n}, record {best}", "série {n}, record {best}"),
     ("{n} d", "{n} j"),
     ("Tokens per active hour", "Jetons par heure active"),
     ("Active time slots", "Créneaux actifs"),
@@ -270,15 +299,43 @@ pub static FR: &[(&str, &str)] = &[
     ("Used to show costs in euros.", "Sert à afficher les coûts en euros."),
     ("{n} accounts", "{n} comptes"),
     ("€ / month", "€ / mois"),
-    (
-        "Monthly price of each plan, to compare with the API-equivalent cost. Leave empty to use the public list price when there is one, enter 0 to leave a plan out.",
-        "Prix mensuel de chaque abonnement, à comparer au coût équivalent API. Laisser vide pour utiliser le prix catalogue public quand il existe, saisir 0 pour exclure un abonnement.",
-    ),
-    (
-        "List price {usd} / month (≈ {eur}), used while the field is empty",
-        "Prix catalogue {usd} / mois (≈ {eur}), utilisé tant que le champ est vide",
-    ),
     ("Left out of the comparison (0)", "Exclu de la comparaison (0)"),
+    (
+        "Leave a price empty to use the public list price, enter 0 to leave a plan out.",
+        "Laisser un prix vide pour utiliser le prix catalogue public, saisir 0 pour exclure un abonnement.",
+    ),
+    ("List price {usd} / month (≈ {eur})", "Prix catalogue {usd} / mois (≈ {eur})"),
+    ("{used} used · {paid} paid", "{used} consommés · {paid} payés"),
+    ("{used} used · no plan price", "{used} consommés · aucun prix d'abonnement"),
+    (
+        "{names} keeps no usage log on this PC, so its plan is not compared.",
+        "{names} ne tient aucun journal d'utilisation sur ce PC : son abonnement n'est pas comparé.",
+    ),
+    (
+        "{names} keep no usage log on this PC, so their plans are not compared.",
+        "{names} ne tiennent aucun journal d'utilisation sur ce PC : leurs abonnements ne sont pas comparés.",
+    ),
+    (
+        "Add a Claude or Codex account to compare its plan.",
+        "Ajouter un compte Claude ou Codex pour comparer son abonnement.",
+    ),
+    // --- statistics overview ---
+    ("In euros", "En euros"),
+    ("At the pace of the last 24 hours", "Au rythme des dernières 24 heures"),
+    ("Streak {n}, record {best}", "Série {n}, record {best}"),
+    (
+        "{tokens} tokens have no public price: costs are a lower bound.",
+        "{tokens} jetons n'ont pas de tarif public : les coûts sont un minimum.",
+    ),
+    (
+        "{tokens} tokens have no public price ({models}): costs are a lower bound.",
+        "{tokens} jetons n'ont pas de tarif public ({models}) : les coûts sont un minimum.",
+    ),
+    ("Retry", "Réessayer"),
+    (
+        "No usage in the last {n} days: try a longer period.",
+        "Aucune consommation sur les {n} derniers jours : essayer une période plus longue.",
+    ),
     // --- general page ---
     (
         "A bar on the tray icon shows the highest usage. Hover for exact percentages.",
@@ -293,10 +350,11 @@ pub static FR: &[(&str, &str)] = &[
     ("Propose", "Proposer"),
     ("Install automatically", "Installer automatiquement"),
     (
-        "Propose: a notification offers each new version. Install automatically: downloaded in the background and installed when CodeNotch is idle. Off: only when you check.",
-        "Proposer : une notification propose chaque nouvelle version. Installer automatiquement : téléchargée en arrière-plan et installée quand CodeNotch est inactif. Désactivé : seulement quand vous vérifiez.",
+        "Propose: an Update button appears in this window. Install automatically: downloaded in the background and installed when CodeNotch is idle. Off: only when you check.",
+        "Proposer : un bouton Mise à jour apparaît dans cette fenêtre. Installer automatiquement : téléchargée en arrière-plan et installée quand CodeNotch est inactif. Désactivé : seulement quand vous vérifiez.",
     ),
     ("Install update", "Installer la mise à jour"),
+    ("Notes", "Notes"),
     ("Update address", "Adresse des mises à jour"),
     (
         "Advanced. The update.json file CodeNotch reads. Leave empty for the official one.",

@@ -89,8 +89,9 @@ addresses are made up.</sub>
   your local Claude Code and Codex transcripts, compared with what your plans cost.
 - **Claude Code hooks**: "working" and "waiting on you" states pushed by Claude Code itself;
   busy detection for Codex, Cursor, OpenCode and Antigravity.
-- **Settings window** in English and French, light, dark or system theme, first-run onboarding,
-  automatic discovery of installed providers.
+- **Settings window** in English and French, light, dark or system theme (after T3 Code's look,
+  set in Inter with ClearType text), first-run onboarding, automatic discovery of installed
+  providers.
 - **Stays out of the way**: folds while a full-screen app or game is in front, game mode, global
   shortcut, tray menu, open at login without admin rights.
 - **Self-update** from a JSON manifest, checksum-verified, with notify, automatic and forced modes.
@@ -133,7 +134,7 @@ custom endpoint" form; for the other providers, set `secretEnv` in `config.gpui.
 | Codex | `<profile>\auth.json` (`~\.codex`, or the account's `profilePath`). | `GET https://chatgpt.com/backend-api/wham/usage`. Fallbacks: a hidden `codex.exe app-server`, then the newest rollout file's last rate-limit snapshot. |
 | Grok | `~\.grok\auth.json`; only entries issued by `https://auth.x.ai` are ever sent. | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` |
 | Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, opened read-only and re-read on every fetch. | `GET https://cursor.com/api/usage-summary` |
-| GitHub Copilot | First found: the account's token, `GH_TOKEN`, `GITHUB_TOKEN`, `oauth_token` in GitHub CLI's `hosts.yml`, then `gh auth token --hostname github.com` run hidden. | `GET https://api.github.com/copilot_internal/user` |
+| GitHub Copilot | First found: the account's token, `GH_TOKEN`, `GITHUB_TOKEN`, the active account's `oauth_token` in GitHub CLI's `hosts.yml`, then `gh auth token --hostname github.com` run hidden. | `GET https://api.github.com/copilot_internal/user` |
 | OpenCode | The account's token (used as a Go API key), else OpenCode's data folder (`$XDG_DATA_HOME\opencode`, then `~\.local\share\opencode`): `auth.json` and `opencode.db`, read-only. | `GET https://opencode.ai/zen/go/v1/usage` (Go API key) or `GET https://opencode.ai/inference/go/v1/usage` (OAuth) |
 | Command Code | The account's token, `COMMAND_CODE_API_KEY`, else `apiKey` in `~\.commandcode\auth.json`. | Four `GET`s under `https://api.commandcode.ai/alpha` |
 | z.ai (GLM) | First found: the account's token, `GLM_API_KEY`, `glm.json` in the data folder, Claude Code `~\.claude\settings.json` (only when its base URL is a z.ai or bigmodel.cn host), ZCode `~\.zcode\v2\config.json` and plaintext values of `credentials.json`, OpenCode `auth.json`. | `GET {https://api.z.ai or https://open.bigmodel.cn}/api/monitor/usage/quota/limit` |
@@ -256,13 +257,17 @@ in the settings for that. `make uninstall` removes the executables again (not yo
 ## Usage
 
 - **Notch**: hover the tab on the screen edge to open it, hover a ring for its card, click a ring to
-  refresh it, right-click a ring for its menu, drag the notch along its edge.
+  refresh it, right-click a ring for its menu, drag the notch along its edge. It folds shortly after
+  the pointer leaves, or at once when you click anywhere outside it (any mouse button; the click
+  still reaches what you clicked). In "always" mode the bar stays and only the card closes.
 - **Taskbar strip** (Settings → Appearance → Taskbar): the same rings in the free space of the
-  taskbar. Hover for the card, click to refresh, right-click for the settings.
+  taskbar. Hover for the card, click to refresh, right-click for the settings. A click outside the
+  strip and its card closes the card at once.
 - **Tray icon**: "Refresh all", "Settings…", "Game mode" and "Quit CodeNotch". Its tooltip can list
   the percentages.
 - **Settings window**: Accounts, Appearance, Notifications, Analytics and General pages. Ctrl+B
-  collapses the sidebar to an icon rail.
+  collapses the sidebar to an icon rail. The Accounts page opens with the account that runs out
+  first before its reset, if any.
 - **Global shortcut** (Settings → General, for example `Ctrl+Alt+N`): show or hide the notch.
 - A second launch does not start a second app: it brings the running one's settings to the front.
 
@@ -281,7 +286,7 @@ codenotch [--settings | --settings-page=<page> | --demo [--theme=<mode>] | --onc
 | `--demo` | GUI on made-up figures for the providers found on this PC. No engine, no network, no single-instance lock. `--theme=light\|dark\|system` forces the theme. |
 | `--once` | Fetch every enabled account once, print one line each, exit. Writes nothing. |
 | `doctor` (or `--doctor`) | Print what the app sees on this machine (presence only, never a secret), exit. |
-| `--version` (or `-V`) | Print `codenotch 0.2.0`, exit. |
+| `--version` (or `-V`) | Print `codenotch 0.3.0`, exit. |
 | `--help` (or `-h`) | Print the version and the usage, exit. |
 | `--updated-from=<version>`, `--wait-pid=<pid>` | Set by the self-updater when it restarts the app. Not for manual use. |
 
@@ -370,8 +375,9 @@ when that removal emptied it.
 The hook server listens on `127.0.0.1:<hookPort>` (default 48666) while `hooksEnabled` is on.
 `codenotch-hook.exe` reads the hook's JSON from stdin (at most 256 KiB), the port from
 `config.gpui.json` and the token from `auth_token`, then posts the event with a 300 ms connect and
-700 ms I/O timeout. It never prints, always exits 0 and does not start CodeNotch when nothing
-listens.
+700 ms I/O timeout. When the TCP listener table shows nothing on that port (CodeNotch closed) it
+stops at once instead of waiting for the connect timeout. It never prints, always exits 0 and does
+not start CodeNotch when nothing listens.
 
 </details>
 
@@ -382,12 +388,24 @@ project, day and hour, in USD and EUR (`usdToEur`), compared with plan prices (`
 The sources are read-only: Claude Code's `<profile>\projects\**\*.jsonl` and Codex's
 `<profile>\sessions\**\rollout-*.jsonl` (and `archived_sessions`). Only usage numbers, model ids,
 working directories and timestamps are read, never message content. The index in
-`analytics-cache.json` is incremental and refreshed 10 seconds after start, every 15 minutes and on
-"Refresh".
+`analytics-cache.json` is incremental and refreshed 2 seconds after start, every 15 minutes, on
+"Refresh", and when the page opens with nothing computed yet. It holds token counts only: costs are
+worked out from them with the current prices on every refresh.
 
-Built-in prices cover Anthropic Claude models and the OpenAI GPT-5 family. A model without a price
-is never priced at 0: its tokens are counted as unpriced and the totals are shown as a lower bound.
-Add or override prices in [`pricing.json`](#pricingjson).
+The page leads with one sentence (the API-equivalent cost of the period against the plan price),
+then the period, provider and model filters, an overview of six figures (API-equivalent cost,
+monthly projection, tokens, sessions, cache hit rate, active days), the evolution chart, the
+activity heatmap, the share of each model, the activity hours and the **Plans**: for Claude Code
+and Codex, what the period's use would have cost at API prices against what the plan cost over the
+same days (×N, a meter that turns green once the plan pays off), next to each plan's monthly price
+(empty = the public list price, 0 = left out). Providers that keep no usage log on the PC (Cursor,
+Grok, Copilot…) are not compared. While a refresh runs, the previous figures stay on screen.
+
+Built-in prices (read on 2026-12-29) cover Anthropic Claude models and OpenAI's models up to the
+GPT-6 line, standard tier and short context: OpenAI's long-context premium (above 272K input
+tokens) and Claude fast mode are not modelled. A model without a price is never priced at 0: its
+tokens are counted as unpriced, the page names those models and the totals are shown as a lower
+bound. Add or override prices in [`pricing.json`](#pricingjson).
 
 ### Taskbar mode
 
@@ -409,12 +427,25 @@ CodeNotch updates itself from a small JSON **manifest**. By default it reads
 (`https://raw.githubusercontent.com/MakFly/codenotch-windows/main/update.json`); Settings →
 General → "Update address" (`updateManifestUrl`) points it elsewhere.
 
-It checks about 20 seconds after start, then every 6 hours, unless `updateMode` is `off`. "Check
-for updates" in Settings → General checks at once in every mode.
+It checks at start (in the background, so the **Update** button below appears as soon as the app
+opens), then every 6 hours, unless `updateMode` is `off`. An automatic check that fails, often
+because the network is not up yet at Windows logon, is retried silently after 15 seconds, 1
+minute, 5 minutes, then every 30 minutes until one succeeds, before going back to every 6 hours.
+"Check for updates" in Settings → General checks at once in every mode and says "up to date" or
+what went wrong; when it finds a version, its "Checking…" toast just goes away. No pop-up or
+Windows notification announces a new version. While one is on offer:
+
+- a blue **Update** button sits at the bottom of the settings sidebar, above "Quit CodeNotch",
+  with the version; a click downloads it with the progress drawn inside the button, installs it
+  and restarts (a failure shows a toast);
+- the General → Updates row says "Version 0.3.0 is available", with **Install update** and, when
+  the manifest has a release page, a small **Notes** button that opens it;
+- the tray menu starts with "Update to 0.3.0", which opens the settings window (hidden while a
+  check, download or install runs).
 
 | Mode (`updateMode`) | With a newer version |
 |---|---|
-| `notify` (default) | A toast "CodeNotch 0.2.0 is available" with **Update** and **Notes** (once per version and session), plus a Windows notification. **Update** downloads, installs and restarts. |
+| `notify` (default) | The **Update** button and the tray entry above; nothing installs until you click. |
 | `auto` | Downloaded in the background and installed when CodeNotch is idle (no Claude Code or Codex session working, settings window not in use), or at the next start. |
 | `off` | No automatic check; the button still works. |
 
@@ -437,9 +468,20 @@ downloaded and installed at once, in every mode, under a toast that cannot be di
    to …". If it cannot be started, the old files are put back. If a restart does not run the
    expected version, that version is reported and never installed automatically again.
 
-The toasts appear in the settings window when it is open, otherwise in a small click-through
+The update toasts ("Checking…", "up to date", errors, "Required update…", "Restarting…",
+"Updated to …") appear in the settings window when it is open, otherwise in a small click-through
 window at the top centre of the notch's screen. An exe running from a cargo `target\` folder never
-updates itself; `CODENOTCH_UPDATE_ALLOW_DEV=1` allows it.
+updates itself ("Self-update is off for development builds."); `CODENOTCH_UPDATE_ALLOW_DEV=1`
+allows it.
+
+A hot reload session (`make dev`) checks for updates like any build but never installs one, even
+with `CODENOTCH_UPDATE_ALLOW_DEV=1`: it runs from a copy of the exes in `.dev\bin`. A required
+update is shown there as a plain offer and nothing downloads on its own. **Update** does a dry
+run: the real download and checks (size, SHA-256, package) with the progress in the button, into
+a temporary folder deleted right after; no file is replaced, nothing restarts, and nothing is
+written to `<data folder>\updates`. The button then reads "Downloaded, not installed (dev mode)",
+as does the General row; a click runs it again, "Check for updates" goes back to the plain offer.
+A failed download or check is reported as usual.
 
 </details>
 
@@ -479,6 +521,17 @@ inside. In a debug build, `CODENOTCH_UPDATE_PRETEND_VERSION=0.0.9` makes the upd
 runs 0.0.9 (not passed to the restarted exe). With `--demo`, the updater runs only when
 `CODENOTCH_UPDATE_URL` is set.
 
+To see the sidebar's **Update** button and try it without installing anything, pretend to run an
+older version in a hot reload session (debug build, environment passed through by `make dev`):
+
+```powershell
+$env:CODENOTCH_UPDATE_PRETEND_VERSION='0.1.0'; make dev
+```
+
+The published `update.json` (0.2.0, `min_version` 0.1.0) is then a plain, not required, offer;
+it appears after the first automatic check (at start) or at once with "Check for updates", and
+**Update** downloads and verifies the real package without installing it.
+
 A dry run: copy `codenotch.exe` and `codenotch-hook.exe` to a scratch folder, zip a second copy as
 `CodeNotch-0.1.0/…`, write a manifest with its SHA-256 and size (add `"min_version": "0.1.0"` to
 make it install without a click), then start the copy with `CODENOTCH_DATA_DIR`,
@@ -499,7 +552,7 @@ The data folder is `%APPDATA%\dev.kev.smashtoken` (the folder earlier versions a
 | File | Written by | What it holds |
 |---|---|---|
 | `config.gpui.json` | app | Accounts and settings. Saved atomically. Unknown keys are kept. |
-| `config.gpui.unreadable.json` | app | A copy of `config.gpui.json` made when it cannot be parsed; the app then starts on defaults. |
+| `config.gpui.unreadable-<date>-<time>.json` | app | A copy of a `config.gpui.json` that could not be loaded, made just before an explicit save replaces it. Earlier copies are kept. |
 | `state.json` | app | Last reading per account, rate-limit back-off deadlines, alert bookkeeping. |
 | `history.jsonl` | app | One line per quota window per fresh reading: `{"a":"<account id>","l":"<window label>","t":<unix secs>,"u":<percent used>,"r":<reset time or null>}`. Pruned to `historyHours`, except samples of a window whose period has not ended yet (kept up to 32 days, thinned to one per 10 minutes) so weekly and monthly forecasts see their whole period. |
 | `analytics-cache.json` | app | Incremental index of the transcripts: per file, bytes read, model, working directory, hourly token counts. No message content. |
@@ -635,7 +688,7 @@ Add or override model prices in `<data folder>\pricing.json`:
 ```json
 {
   "models": {
-    "gpt-6-luna":      { "input": 1.25, "output": 10.0, "cacheRead": 0.125, "cacheWrite": 1.25 },
+    "gpt-7-nova":      { "input": 1.25, "output": 10.0, "cacheRead": 0.125, "cacheWrite": 1.25 },
     "claude-opus-5-5": { "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0, "cacheWrite1h": 8.0 },
     "claude-opus-4-1": null
   }
@@ -666,7 +719,7 @@ Add or override model prices in `<data folder>\pricing.json`:
 | `CODENOTCH_QODER_SIDECAR` | Path of `qoder-usage.cjs`, searched first. |
 | `CODENOTCH_QODER_NODE` | Path of `node.exe` for the Qoder sidecar. |
 | `CODENOTCH_UPDATE_URL` | Update manifest address, instead of the setting. Also accepts `file://` URLs and paths. With `--demo`, starts the updater. |
-| `CODENOTCH_UPDATE_ALLOW_DEV` | `1` = allow self-update of an exe running from a cargo `target\` folder. |
+| `CODENOTCH_UPDATE_ALLOW_DEV` | `1` = allow self-update of an exe running from a cargo `target\` folder (never in a hot reload session). |
 | `CODENOTCH_UPDATE_PRETEND_VERSION` | Debug builds only: the version the updater compares with (dry runs). |
 | `CLAUDE_CONFIG_DIR` | An extra Claude Code profile folder for the hooks installer, and the default Claude folder for analytics. |
 | `CODEX_HOME` | The Codex folder for analytics and activity, instead of `~\.codex`. |
@@ -780,15 +833,19 @@ this member sent; sync goes on from then.
   debug level, release builds at info level.
 - **What does the app see?** Run `codenotch.exe doctor`. It is read-only and prints no secrets.
 - **Readings without side effects**: `$env:CODENOTCH_NO_SPAWN = "1"; codenotch.exe --once`.
-- **Try with a clean data folder**: set `CODENOTCH_DATA_DIR` to an empty folder.
+- **Try with a clean data folder**: set `CODENOTCH_DATA_DIR` to an empty folder. In development,
+  `make dev FRESH=1` starts the hot reload session on an empty `.dev\state` (onboarding and
+  default settings again).
 - **Notch drawing or mouse problems**: start with `CODENOTCH_NOTCH_NO_REGION=1` to see whether
   the window region is involved.
 - **Build fails with "Access is denied (os error 5)"**: a running `codenotch.exe` locks its file.
   Quit it from the tray or run `make stop`.
 - **"codenotch-hook.exe was not found" when installing hooks**: build the hook
   (`cargo build -p codenotch-hook`, or `--release`) so it sits next to `codenotch.exe`.
-- **Config unreadable**: the app starts on defaults and keeps a copy as
-  `config.gpui.unreadable.json`. The original stays in place until the next save.
+- **Config unreadable**: the app starts on defaults, shows the error and never writes the file on
+  its own (discovery, sign-in, hooks). The original stays in place until you save the settings
+  yourself; that save first copies it to a new `config.gpui.unreadable-<date>-<time>.json` and is
+  refused if the copy fails.
 - **Hook server port taken by another program**: the hook server's state is not shown in the UI
   yet. Quit CodeNotch, set `hookPort` in `config.gpui.json` to a free port and start it again; the
   helper reads the port on every call, so the hooks do not need to be reinstalled.
@@ -806,7 +863,7 @@ version (`rustup check` shows it), run `make ci` and fix any new clippy lints, t
 
 ```powershell
 make demo        # debug build, then the GUI on made-up figures (no engine, no network)
-make hot         # rebuild on save and restart the debug app after a successful build
+make dev         # rebuild on save and restart the debug app (alias: make hot); FRESH=1 = clean data
 make ci          # fmt-check + clippy -D warnings + tests: run before every push
 ```
 
@@ -823,11 +880,28 @@ Use `cargo build -j 2` or `CARGO_BUILD_JOBS=2` in your environment if compiler p
 too much RAM. Lowering the job count limits concurrent compilation.
 For new GPUI projects, see the [Rust + GPUI Windows starter](https://github.com/MakFly/rust-gpui-windows-starter).
 
-Hot reload keeps the current app running during compilation and after a failed build.
-Each session runs copies of both executables with a temporary data folder that persists across
-reloads. Ctrl+C closes that instance and removes the session directory. If Windows Make asks
-to terminate the batch job, confirm the prompt. To run hot reload directly, use
-`bun run scripts/hot.ts -- --demo`.
+Hot reload keeps the current app running during compilation and after a failed build. It runs
+copies of both executables from `.dev\bin` (so cargo can relink `target\`) on its own data folder,
+`.dev\state` at the repository root (git-ignored, kept by `cargo clean`): settings, onboarding,
+accounts, history and the analytics cache are kept from one `make dev` to the next, apart from
+the installed app's `%APPDATA%\dev.kev.smashtoken`. A `CODENOTCH_DATA_DIR` already set in your
+environment is used instead. `make dev FRESH=1` (or `--fresh`) deletes `.dev\state` first, and only
+that folder (never a `CODENOTCH_DATA_DIR`, nor a link or junction, nor anything outside the
+repository): the way to see the onboarding again. The watcher ignores `.dev`.
+
+The session checks for updates but never installs one (see [Updates](#updates)). It never
+touches "Open at login" (the Windows Run entry belongs to the installed app; the setting is only
+saved), but **Install hooks** in a session does point Claude Code's hooks at
+`.dev\bin\codenotch-hook.exe` (Claude Code's settings are shared): reinstall them from the
+installed app afterwards. A second `make dev` at the same time shares `.dev\state`: its app sees
+the first one running (instance lock), asks it to open its settings and exits, so only one
+instance ever uses the folder.
+
+Ctrl+C (or a rebuild) closes stdin of the app, which then quits through its normal shutdown:
+pending settings edits are sent, the config and state are written, then it exits. If Windows
+Make asks to terminate the batch job, confirm the prompt; make may report exit code 130 for the
+interrupt. To run hot reload directly, use `bun run scripts/hot.ts -- --demo` (`--fresh` before
+`--`).
 
 <details>
 <summary><b>All <code>make</code> targets</b></summary>
@@ -842,7 +916,7 @@ to terminate the batch job, confirm the prompt. To run hot reload directly, use
 | `make check` | `cargo check --workspace`. |
 | `make demo` | Debug build, then `--demo`. |
 | `make run` | Debug build, then start the real app. |
-| `make hot` / `make dev` | Rebuild on changes to `crates/`, `Cargo.toml`, `Cargo.lock` or `.cargo/`, then restart the debug copy after a successful build. |
+| `make hot` / `make dev` | Rebuild on changes to `crates/`, `Cargo.toml`, `Cargo.lock` or `.cargo/`, then restart the debug copy (`.dev\bin`) on its kept data folder `.dev\state` after a successful build. `FRESH=1` deletes `.dev\state` first. |
 | `make run-release` | Release build, then start the real app. |
 | `make settings` | Debug build, then start with the settings window open. |
 | `make once` / `make once-safe` | Debug build, then `--once` (`once-safe` sets `CODENOTCH_NO_SPAWN=1`). |
@@ -858,14 +932,15 @@ to terminate the batch job, confirm the prompt. To run hot reload directly, use
 | `make install` / `make uninstall` | Copy both release executables to `%LOCALAPPDATA%\Programs\CodeNotch` / remove them. |
 | `make stop` | Kill every running `codenotch.exe` (a running exe makes the next build fail to link). |
 | `make logs` | Show the end of the log (`TAIL=50`, `FOLLOW=1` to keep following). |
-| `make data-dir` | Print the data folder path. |
+| `make data-dir` | Print the data folder path (`make dev` uses `.dev\state` instead). |
 | `make clean-dev` | Remove debug and test build artifacts while keeping release builds and `dist\`. |
 | `make clean` | `cargo clean` and remove `dist\`. |
 | `make size` / `make loc` | Size of the release executables / lines of Rust per crate. |
 
 Variables: `ARGS=...` adds arguments to the run targets (`make hot ARGS=--demo SAFE=1`), `SAFE=1`
-sets `CODENOTCH_NO_SPAWN=1` for them, `CRATE=` picks the package for `test-crate`, `INSTALL_DIR=`
-changes the install folder, `CARGO=` the cargo executable.
+sets `CODENOTCH_NO_SPAWN=1` for them, `FRESH=1` makes `hot`/`dev` start from an empty
+`.dev\state`, `CRATE=` picks the package for `test-crate`, `INSTALL_DIR=` changes the install
+folder, `CARGO=` the cargo executable.
 
 </details>
 
@@ -881,13 +956,14 @@ changes the install folder, `CARGO=` the cargo executable.
 | [`crates/activity`](crates/activity) | `codenotch-activity` | Hook server, transcript watcher, hooks installer, busy state. |
 | [`crates/hook`](crates/hook) | `codenotch-hook` | `codenotch-hook.exe`, the helper Claude Code calls. |
 | [`crates/platform`](crates/platform) | `codenotch-platform` | Win32 services: full-screen detection, autostart, hotkey, tray, single instance, Credential Manager, taskbar measurement. |
-| [`crates/ui-kit`](crates/ui-kit) | `codenotch-ui-kit` | GPUI shared kit: UI model, theme, ring painter, controls, toasts, overlay windows. |
+| [`crates/ui-kit`](crates/ui-kit) | `codenotch-ui-kit` | GPUI shared kit: UI model, theme, bundled Inter font and Lucide icons, ring painter, controls, toasts, overlay windows. |
 | [`crates/ui-notch`](crates/ui-notch) | `codenotch-ui-notch` | Notch pill, hover card, reset card, taskbar strip, provider marks. |
 | [`crates/ui-settings`](crates/ui-settings) | `codenotch-ui-settings` | Settings window (including the Teams page), onboarding, analytics view. |
 | [`crates/teams-schema`](crates/teams-schema) | `codenotch-teams-schema` | Team sync event contract: closed value sets, validation, JSON schema. |
 | [`crates/teams`](crates/teams) | `codenotch-teams` | Team sync client: privacy filter, durable outbox, revisions, pairing. No UI, no thread of its own. |
 | [`crates/engine`](crates/engine) | `codenotch-engine` | Scheduler, back-off, persistence, self-update, the Team sync worker; turns providers, activity and alerts into snapshots. |
 | [`crates/app`](crates/app) | `codenotch` | `codenotch.exe`: CLI and wiring. |
+| [`vendor/gpui`](vendor/gpui) | `gpui` | GPUI 0.2.2 with ClearType text and pixel-snapped SVGs ([`CODENOTCH.md`](vendor/gpui/CODENOTCH.md)), used through `[patch.crates-io]`; not a workspace member. |
 
 Tests that read the real machine are `#[ignore]`d and never run by default. Run them by hand (read-only,
 aggregate output only):
@@ -965,4 +1041,12 @@ skipped, never decrypted); Antigravity's token in Windows Credential Manager.
   (`@lobehub/icons-static-svg`, MIT License, © LobeHub). Their notice and the trademark note are in
   [`crates/ui-notch/assets/glyphs/NOTICE.md`](crates/ui-notch/assets/glyphs/NOTICE.md). The marks
   are trademarks of their owners and identify the product whose usage is shown.
+- Look after [T3 Code](https://github.com/pingdotgg/t3code) (MIT, © T3 Tools Inc.): its dark and
+  light appearance is reproduced; no code was copied.
+- Typeface: [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1), embedded. Icons:
+  [Lucide](https://lucide.dev) (ISC License), embedded unmodified.
+- UI framework: [GPUI](https://github.com/zed-industries/zed) 0.2.2 (Apache License 2.0), vendored
+  in `vendor/gpui` with the changes listed in its `CODENOTCH.md`.
+- Every licence text is in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), which ships with
+  the release.
 - CodeNotch for Windows is released under the [MIT License](LICENSE).

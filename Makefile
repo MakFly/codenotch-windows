@@ -85,6 +85,7 @@ PACKAGES = $(patsubst codenotch-app,codenotch,$(addprefix codenotch-,$(notdir $(
 # variable. The `##=` lines are shown by `make help`.
 ##= ARGS=...       Extra arguments for the run targets, e.g. make once ARGS=--help
 ##= SAFE=1         Run targets set CODENOTCH_NO_SPAWN=1: the app spawns no helper CLIs
+##= FRESH=1        hot/dev: delete .dev\state first (only that folder; never a CODENOTCH_DATA_DIR): onboarding and defaults again
 ##= CRATE=name     Package for test-crate, e.g. CRATE=codenotch-core
 ##= FOLLOW=1       logs: keep following the log file (Ctrl+C to stop)
 ##= TAIL=n         logs: number of lines to show (default 50)
@@ -92,6 +93,7 @@ PACKAGES = $(patsubst codenotch-app,codenotch,$(addprefix codenotch-,$(notdir $(
 ##= CARGO=         cargo executable (default cargo)
 ARGS   :=
 SAFE   :=
+FRESH  :=
 CRATE  :=
 FOLLOW :=
 TAIL   := 50
@@ -224,7 +226,7 @@ hook: ## Debug build of codenotch-hook.exe only
 check: ## cargo check --workspace (fast type check, no exe)
 	$(CARGO) check --workspace
 
-##@ Run   (debug build first; ARGS=... adds arguments, SAFE=1 sets CODENOTCH_NO_SPAWN=1)
+##@ Run   (debug build first; ARGS=... adds arguments, SAFE=1 sets CODENOTCH_NO_SPAWN=1; hot/dev: FRESH=1 starts from an empty .dev\state)
 demo: build ## Open the notch on fake data (--demo): no engine, no network
 	$(NO_SPAWN) "$(DEBUG_EXE)" --demo $(ARGS)
 
@@ -233,8 +235,8 @@ run: build ## Start the real app (debug build)
 
 dev: hot ## Alias for hot
 
-hot: ## Rebuild on save and restart an isolated debug copy after a successful build (Bun, Ctrl+C to stop)
-	@bun run scripts/hot.ts --cargo "$(CARGO)" --target-dir "$(TARGET_DIR)" $(if $(filter 1,$(SAFE)),--safe) -- $(ARGS)
+hot: ## Rebuild on save, restart a debug copy (.dev\bin) on its own kept data folder (.dev\state); FRESH=1 deletes it first (Bun, Ctrl+C to stop)
+	@bun run scripts/hot.ts --cargo "$(CARGO)" --target-dir "$(TARGET_DIR)" $(if $(filter 1,$(SAFE)),--safe) $(if $(filter 1,$(FRESH)),--fresh) -- $(ARGS)
 
 run-release: release ## Start the real app (release build)
 	$(NO_SPAWN) "$(RELEASE_EXE)" $(ARGS)
@@ -303,7 +305,7 @@ stop: ## Kill every running codenotch.exe (a running exe makes the next build fa
 logs: ## Show the end of the app log (TAIL=50 lines, FOLLOW=1 to keep following)
 	@$(PS) "$(LOGS_PS)"
 
-data-dir: ## Print the data folder path (CODENOTCH_DATA_DIR or %APPDATA%\dev.kev.smashtoken)
+data-dir: ## Print the data folder path (CODENOTCH_DATA_DIR or %APPDATA%\dev.kev.smashtoken; make dev uses .dev\state)
 	@echo $(DATA_DIR)
 
 clean-dev: ## Remove debug and test build artifacts (keeps release builds and dist)

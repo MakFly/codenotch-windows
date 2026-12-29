@@ -19,12 +19,6 @@ pub static FR: &[(&str, &str)] = &[
         "CodeNotch est à jour ({version}).",
     ),
     (
-        "CodeNotch {version} is available",
-        "CodeNotch {version} est disponible",
-    ),
-    ("Notes", "Notes"),
-    ("Downloading… {n}%", "Téléchargement… {n} %"),
-    (
         "Required update to {version}…",
         "Mise à jour obligatoire vers {version}…",
     ),

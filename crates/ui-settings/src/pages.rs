@@ -6,8 +6,8 @@ use crate::logic::{self, Edit, Tone, UpdateAction};
 use crate::view::{Field, Limit, SettingsView};
 use crate::widgets::{
     self, caption, eid, fill_rest, group, item, item_disabled, mark_avatar, mark_for, note,
-    section, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION, CONTROL_H, DESC, FONT,
-    LOGO,
+    section, surface, tabular, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION,
+    CONTROL_H, DESC, FONT, LOGO, ROW_PAD_X,
 };
 use crate::Page;
 use codenotch_core::config::{
@@ -30,17 +30,37 @@ const FIELD_W: f32 = 220.0;
 /// Price / rate inputs of the plans card and their unit column (right edges aligned).
 const PLAN_INPUT_W: f32 = 120.0;
 const PLAN_SUFFIX_W: f32 = 56.0;
+/// Plans rows: the name column, the gap after the mark, the field column (input, gap,
+/// suffix), the meter's thickness, and the content width under which a row stacks its outcome
+/// under the name.
+const PLAN_NAME_W: f32 = 200.0;
+const PLAN_MARK_GAP: f32 = 12.0;
+const PLAN_FIELD_COL_W: f32 = PLAN_INPUT_W + 8.0 + PLAN_SUFFIX_W;
+const PLAN_METER_H: f32 = 6.0;
+const PLAN_STACK_W: f32 = 640.0;
 
 pub(crate) fn s(text: impl Into<String>) -> SharedString {
     SharedString::from(text.into())
 }
 
+/// Text colour of a status line (every one passes 4.5:1 on the page and the surface).
 pub(crate) fn tone_color(t_: &Theme, tone: Tone) -> gpui::Hsla {
     match tone {
-        Tone::Normal => t_.muted_foreground,
-        Tone::Muted => t_.muted_foreground.opacity(0.75),
+        Tone::Normal | Tone::Muted => t_.muted_foreground,
         Tone::Warn => t_.warning,
         Tone::Error => t_.destructive,
+    }
+}
+
+/// Width of the usage column of the account rows for a content width (`None`: the meter goes
+/// under the name, the window is too narrow for three columns).
+pub(crate) fn meter_column_w(content_w: f32) -> Option<f32> {
+    if content_w >= 820.0 {
+        Some(280.0)
+    } else if content_w >= 640.0 {
+        Some(220.0)
+    } else {
+        None
     }
 }
 
@@ -84,7 +104,7 @@ impl SettingsView {
         self.switch(id, on, t_).on_change(self.on_edit(cx, make))
     }
 
-    /// A switch (no On/Off text, as in shadcn).
+    /// A switch (no On/Off text).
     pub(crate) fn switch(&self, id: impl Into<gpui::ElementId>, on: bool, t_: &Theme) -> Toggle {
         Toggle::new(id, on, *t_)
     }
@@ -115,8 +135,9 @@ impl SettingsView {
         self.text_box(self.inputs.get(field), width, t_)
     }
 
-    /// shadcn Input: 36 px, 8 px radius, 1 px `input` border, control fill; while focused
-    /// (click or Tab) the border turns `ring` and the 3 px `ring`/50 ring sits just outside it.
+    /// Text box: 32 px, 8 px radius, 1 px `input` border, control fill; while focused (click or
+    /// Tab) the border turns to the primary with a 3 px ring of it at 24 % around (T3 Code's
+    /// input focus).
     /// The frame is drawn here, once, around the gpui-component `Input` (which draws no border
     /// or fill of its own: its own focus border was a few px off this frame, so the two looked
     /// like a doubled ring).
@@ -135,7 +156,6 @@ impl SettingsView {
             .border_1()
             .border_color(if focused { t_.ring } else { t_.input })
             .bg(t_.control)
-            .when(t_.card_shadow, |d| d.shadow_xs())
             .child(
                 Input::new(input)
                     .appearance(false)
@@ -150,7 +170,7 @@ impl SettingsView {
             .relative()
             .child(frame)
             .when(focused, |d| {
-                d.child(widgets::focus_ring(t_, widgets::RADIUS))
+                d.child(widgets::input_ring(t_, widgets::RADIUS))
             })
     }
 
@@ -161,20 +181,62 @@ impl SettingsView {
     }
 
     fn slider(&self, limit: Limit, t_: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (state, focus, value, id) = match limit {
+        let (state, focus, value, id, (min, max)) = match limit {
             Limit::Warn => (
                 &self.warn,
                 &self.warn_focus,
                 self.edited.settings.alert_percent,
                 "slider-warn",
+                (1.0, 99.0),
             ),
             Limit::Critical => (
                 &self.crit,
                 &self.crit_focus,
                 self.edited.settings.critical_percent,
                 "slider-crit",
+                (2.0, 100.0),
             ),
         };
+        // gpui-component tints its track with the fill colour: draw the track (neutral, like
+        // the usage meters), the primary fill and the thumb here, under a transparent slider that
+        // keeps the pointer and keyboard handling.
+        let share = ((f32::from(value) - min) / (max - min)).clamp(0.0, 1.0);
+        let thumb = gpui::white();
+        let visual = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(t_.muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(share))
+                            .rounded_full()
+                            .bg(t_.primary),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-5.))
+                            .left(gpui::relative(share))
+                            .ml(px(-8.))
+                            .size(px(16.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(t_.primary)
+                            .bg(thumb),
+                    ),
+            );
         div()
             .flex()
             .items_center()
@@ -195,7 +257,13 @@ impl SettingsView {
                     .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                         this.on_slider_key(limit, e, window, cx)
                     }))
-                    .child(Slider::new(state)),
+                    .child(
+                        div().relative().child(visual).child(
+                            Slider::new(state)
+                                .bg(gpui::transparent_black())
+                                .text_color(gpui::transparent_black()),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -220,7 +288,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let rows = logic::account_rows(lang, &self.edited, &snap.accounts, snap.now);
-        // No "Accounts" section header: it would repeat the page title.
+        // No "Accounts" section title: the page heading introduces the list.
         let mut page = div().flex().flex_col();
 
         let list = if rows.is_empty() {
@@ -244,7 +312,7 @@ impl SettingsView {
             .child(list)
             .child(caption(
                 t_,
-                t(lang, "Enabled accounts appear on the notch in this order. Drag a card by its handle on the left, or use Move up / Move down in its … menu, to reorder them. Accounts of one provider stay together.")
+                t(lang, "The notch shows enabled accounts in this order. Drag a row by its handle, or use Move up / Move down in its menu.")
                     .to_string(),
             ));
 
@@ -424,9 +492,10 @@ impl SettingsView {
         ))
     }
 
-    /// The account cards in the order shown (the live preview order while a card is dragged):
-    /// each card has a drag handle (⋮⋮, shown on hover) on its left edge; the dragged card's
-    /// slot is a dashed placeholder and the other cards move around it as the pointer moves.
+    /// The account rows in the order shown (the live preview order while a row is dragged), in
+    /// one surface divided by hairlines: each row has a drag handle (⋮⋮, shown on hover) on its
+    /// left edge; the dragged row's slot stays as a quiet empty band and the other rows move
+    /// around it as the pointer moves.
     fn account_list(
         &mut self,
         rows: Vec<logic::AccountRow>,
@@ -474,7 +543,8 @@ impl SettingsView {
             .map_or_else(|| ids.clone(), |r| r.preview.clone());
         let dragged = self.reorder.as_ref().map(|r| r.id.clone());
         let held = self.reorder.as_ref().is_some_and(|r| r.held);
-        let card_w = self.content_width(window, codenotch_ui_kit::metrics::SETTINGS_CONTENT_MAX_W);
+        let list_w = self.content_width(window, codenotch_ui_kit::metrics::SETTINGS_CONTENT_MAX_W);
+        let meter_w = meter_column_w(list_w);
 
         let mut rows = rows;
         rows.sort_by_key(|r| {
@@ -483,57 +553,48 @@ impl SettingsView {
                 .position(|id| *id == r.id)
                 .unwrap_or(usize::MAX)
         });
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let mut list = surface(t_)
             // Every move of an account drag (inside or outside the list): auto-scroll near the
             // top / bottom of the scrolling pane.
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<AccountDrag>, _, cx| {
                 this.drag_autoscroll(f32::from(e.event.position.y), cx)
             }));
-        for row in rows {
+        for (position, row) in rows.into_iter().enumerate() {
             let id = row.id.clone();
             let index = ids.iter().position(|i| *i == id).unwrap_or(0);
             let is_dragged = dragged.as_deref() == Some(id.as_str());
             let preview = AccountDragPreview {
                 theme: *t_,
                 name: row.name.clone(),
-                subtitle: row.subtitle.clone(),
+                plan: row.plan.clone(),
                 letters: row.letters,
                 provider: row.provider.clone(),
                 enabled: row.enabled,
-                width: card_w,
+                // Inset from the list on both sides, so the floating copy reads as lifted.
+                width: list_w - 36.0,
             };
-            let body = self.account_row(row, index, &order, t_, lang, cx);
+            let body = self.account_row(row, index, &order, meter_w, t_, lang, cx);
             let group_name = SharedString::from(format!("acct:{id}"));
             let over_id = id.clone();
             let mut slot = div()
                 .id(eid("acct", &id))
                 .relative()
                 .group(group_name.clone())
+                .when(position > 0, |d| d.border_t_1().border_color(t_.border))
                 .on_drag_move(
                     cx.listener(move |this, e: &DragMoveEvent<AccountDrag>, _, cx| {
                         this.drag_over_account(&over_id, e, cx)
                     }),
                 );
             if is_dragged {
-                // The slot the card will land in: dashed outline, same height.
-                slot = slot.child(
-                    div()
-                        .rounded(px(widgets::CARD_RADIUS))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(t_.muted_foreground.opacity(0.7))
-                        .bg(t_.muted.opacity(0.35))
-                        .child(body.opacity(0.)),
-                );
+                // The slot the row will land in: a quiet band, same height.
+                slot = slot.child(div().bg(t_.muted).child(body.opacity(0.)));
                 if held {
                     // Dev capture only: no real pointer, draw the floating copy by hand.
                     slot = slot.child(
                         div()
                             .absolute()
-                            .top(px(26.))
+                            .top(px(22.))
                             .left(px(18.))
                             .child(preview.render_card(mark_for(&preview.provider, cx))),
                     );
@@ -563,18 +624,20 @@ impl SettingsView {
                         let preview = preview.clone();
                         cx.new(|_| preview)
                     });
-                slot = slot.child(widgets::card(t_).child(body)).child(handle);
+                slot = slot.child(body).child(handle);
             }
             list = list.child(slot);
         }
         list
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn account_row(
         &self,
         row: logic::AccountRow,
         index: usize,
         order: &[(String, ProviderKind)],
+        meter_w: Option<f32>,
         t_: &Theme,
         lang: Lang,
         cx: &mut Context<Self>,
@@ -584,23 +647,11 @@ impl SettingsView {
         let enable = {
             let id = id.clone();
             self.switch(eid("enable", &id), row.enabled, t_)
+                .small()
                 .on_change(self.on_edit(cx, move |on| Edit::AccountEnabled { id: id.clone(), on }))
         };
-        let mut status = row.status.clone();
-        if row.enabled && !row.visible {
-            status = format!(
-                "{status}{}{}",
-                if status.is_empty() { "" } else { " · " },
-                t(lang, "hidden from the notch")
-            );
-        }
-        if row.refreshing {
-            status = format!("{status} {}", format::ELLIPSIS);
-        }
 
-        // Windows 11 Settings card: logo, name / identity · plan / status, then Sign in (when
-        // needed), the On/Off switch and a "More options" menu with the other actions.
-        let kind = row.provider.clone();
+        // The "…" menu: notch visibility, reorder, rename, remove.
         let mut entries: Vec<MenuEntry> = Vec::new();
         if row.enabled {
             let (vid, visible) = (id.clone(), row.visible);
@@ -626,7 +677,6 @@ impl SettingsView {
         }
         // Keyboard / menu reorder: past the neighbour (with its provider when it is the
         // neighbouring provider), the same order model as dragging.
-        let _ = kind;
         for (up, label, enabled) in [
             (true, "Move up", row.can_move_up),
             (false, "Move down", row.can_move_down),
@@ -669,64 +719,181 @@ impl SettingsView {
             *t_,
         );
 
-        let text = fill_rest(div().flex().flex_col())
+        // Name column: name with the plan beside it, the identity (once) or the notch
+        // visibility under it.
+        let mut second: Vec<String> = Vec::new();
+        if let Some(identity) = row.identity.clone() {
+            second.push(identity);
+        }
+        if row.enabled && !row.visible {
+            second.push(logic::sentence_case(t(lang, "hidden from the notch")));
+        }
+        let name_col = fill_rest(div().flex().flex_col().gap(px(2.)))
+            .when(!row.enabled, |d| d.opacity(0.6))
             .child(
                 div()
-                    .text_size(px(FONT))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t_.foreground)
-                    .truncate()
-                    .child(row.name.clone()),
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(FONT))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t_.foreground)
+                            .truncate()
+                            .child(row.name.clone()),
+                    )
+                    .when_some(row.plan.clone(), |d, plan| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(DESC))
+                                .line_height(px(20.))
+                                .text_color(t_.muted_foreground)
+                                .child(plan),
+                        )
+                    }),
             )
-            .when_some(row.subtitle.clone(), |d, sub| {
-                d.child(
+            .children(second.into_iter().map(|line| {
+                div()
+                    .text_size(px(DESC))
+                    .line_height(px(18.))
+                    .text_color(t_.muted_foreground)
+                    .truncate()
+                    .child(line)
+            }));
+
+        // Usage column: the meter, its figure and the line under it — or one sentence.
+        let mut note_text = row.note.clone();
+        if row.refreshing && !note_text.ends_with(format::ELLIPSIS) {
+            note_text = format!("{note_text} {}", format::ELLIPSIS);
+        }
+        let usage = match row.meter.clone() {
+            Some(m) => {
+                // The meter fill: the grade fills (3:1); the words under it carry the status.
+                let fill = t_.usage_color(Some(m.used), &self.edited.settings);
+                let f = m.fraction.clamp(0.0, 1.0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font(tabular(t_))
+                                    .text_size(px(DESC))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t_.foreground)
+                                    .child(m.figure),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(CAPTION))
+                                    .line_height(px(18.))
+                                    .text_color(t_.muted_foreground)
+                                    .truncate()
+                                    .child(m.label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(5.))
+                            .mb(px(5.))
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(t_.muted)
+                            .when(f > 0.0, |d| {
+                                d.child(
+                                    div()
+                                        .h_full()
+                                        .min_w(px(6.))
+                                        .w(gpui::relative(f))
+                                        .rounded_full()
+                                        .bg(fill),
+                                )
+                            }),
+                    )
+                    .when(!note_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(CAPTION))
+                                .line_height(px(16.))
+                                .text_color(tone_color(t_, row.tone))
+                                .truncate()
+                                .child(note_text.clone()),
+                        )
+                    })
+            }
+            None => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(
                     div()
                         .text_size(px(DESC))
                         .line_height(px(18.))
-                        .text_color(t_.muted_foreground)
-                        .truncate()
-                        .child(sub),
+                        .text_color(if row.signed_out && row.enabled {
+                            t_.secondary_foreground
+                        } else {
+                            tone_color(t_, row.tone)
+                        })
+                        .child(note_text.clone()),
                 )
-            })
-            .when(!status.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_size(px(DESC))
-                        .line_height(px(18.))
-                        .text_color(tone_color(t_, row.tone))
-                        .child(status.clone()),
-                )
-            });
+                .when(row.signed_out && row.enabled, |d| {
+                    d.child(
+                        Btn::new(eid("signin", &id), t(lang, "Sign in").to_string(), *t_)
+                            .small()
+                            .on_click(self.on_command(Command::SignIn(id.clone()))),
+                    )
+                }),
+        };
+        let usage = usage.when(!row.enabled, |d| d.opacity(0.6));
 
         let controls = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(12.))
-            .when(row.signed_out && row.enabled, |d| {
-                d.child(
-                    Btn::new(eid("signin", &id), t(lang, "Sign in").to_string(), *t_)
-                        .primary()
-                        .on_click(self.on_command(Command::SignIn(id.clone()))),
-                )
-            })
+            .gap(px(6.))
             .child(enable)
             .child(more);
+        let mark = mark_avatar(t_, row.letters, mark_for(&row.provider, cx), !row.enabled);
 
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .min_h(px(40.))
-            .child(mark_avatar(
-                t_,
-                row.letters,
-                mark_for(&row.provider, cx),
-                !row.enabled,
-            ))
-            .child(text)
-            .child(controls);
+        let line = match meter_w {
+            Some(w) => div()
+                .flex()
+                .items_center()
+                .gap(px(20.))
+                .child(div().flex_none().child(mark))
+                .child(name_col)
+                .child(div().flex_none().w(px(w)).child(usage))
+                .child(div().ml(px(4.)).child(controls)),
+            None => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(div().flex_none().child(mark))
+                        .child(name_col)
+                        .child(controls),
+                )
+                .child(div().pl(px(LOGO + 16.)).child(usage)),
+        };
 
         let editor = renaming.then(|| {
             div()
@@ -734,7 +901,7 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.))
-                .pl(px(LOGO + 16.))
+                .pl(px(LOGO + 20.))
                 .child(self.input(Field::Rename, 220., t_))
                 .child(
                     Btn::new(eid("rename-ok", &id), t(lang, "Save").to_string(), *t_)
@@ -756,12 +923,11 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .px(px(16.))
-            .py(px(13.))
-            // Same height for every account card (three text lines), content centred.
-            .min_h(px(78.))
+            .px(px(ROW_PAD_X))
+            .py(px(14.))
+            .min_h(px(76.))
             .justify_center()
-            .child(header)
+            .child(line)
             .children(editor)
     }
 
@@ -1456,51 +1622,26 @@ impl SettingsView {
 
     // The page itself: `pages_stats.rs`.
 
-    /// The "Plans" section of the statistics page.
+    /// The "Plans" section of the statistics page: one surface, one row per Claude Code / Codex
+    /// plan (the providers with a usage log on this PC) — the mark and plan name, used vs paid
+    /// over the period on one meter whose track is the plan price (green once the plan pays
+    /// off, neutral below, never red) with the ×N, and the monthly price field. A provider with
+    /// several plan lines shows its outcome once and a price field per plan under it (usage is
+    /// never split between plans). Last row: the dollar rate. Under the surface, the providers
+    /// whose plans are never compared. `summary`: the period's figures (`None` while there are
+    /// none); the page's provider / model filter does not apply here.
     pub(crate) fn plans_section(
         &mut self,
+        summary: Option<&codenotch_core::AnalyticsSummary>,
         snap: &Snapshot,
         t_: &Theme,
         lang: Lang,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        // Every row: the same input width and a fixed suffix column, so the fields' right
-        // edges line up; all rows in one panel, divided by hairlines.
-        let suffix = |text: &str| {
-            div()
-                .flex_none()
-                .w(px(PLAN_SUFFIX_W))
-                .text_size(px(CAPTION))
-                .text_color(t_.muted_foreground)
-                .child(text.to_string())
-        };
-        let field = |input: AnyElement, unit: &str, error: Option<Div>| {
-            div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(input)
-                        .child(suffix(unit)),
-                )
-                .children(error)
-        };
-        let mut items = vec![item(
-            t_,
-            t(lang, "1 US dollar in euros").to_string(),
-            Some(s(t(lang, "Used to show costs in euros."))),
-            field(
-                self.input(Field::Rate, PLAN_INPUT_W, t_).into_any_element(),
-                "€",
-                self.field_error(Field::Rate, t_, lang),
-            ),
-        )];
+        let model = logic::plans_model(summary, &self.edited, &snap.accounts);
+        let stacked = self.content_width(window, codenotch_ui_kit::metrics::SETTINGS_STATS_MAX_W)
+            < PLAN_STACK_W;
         let settings = self.edited.settings.clone();
         // Whole amounts: "200 $", "184 €" ("$200" in English).
         let whole = |v: f64, currency: &str| {
@@ -1508,61 +1649,138 @@ impl SettingsView {
                 .replace(",00", "")
                 .replace(".00", "")
         };
-        for line in logic::plan_lines(&self.edited, &snap.accounts) {
-            let plan = line.plan.as_deref();
-            let list_usd = codenotch_core::config::list_price_usd(&line.provider, plan);
-            let list_eur = logic::list_price_eur(&settings, &line.provider, plan);
-            // An empty field uses the list price: show it as the placeholder.
-            let placeholder = list_eur.map_or_else(
-                || format::DASH.to_string(),
-                |eur| format!("≈ {}", logic::format_number(lang, eur.round())),
-            );
-            let input = self.ensure_plan_input(&line.key, &placeholder, window, cx);
-            let mut desc: Vec<String> = Vec::new();
-            if line.accounts > 1 {
-                desc.push(tf(
-                    lang,
-                    "{n} accounts",
-                    &[("n", &line.accounts.to_string())],
-                ));
-            }
-            match logic::resolve_plan_price(&settings, &line.provider, plan) {
-                logic::PlanPrice::List(eur) => desc.push(tf(
-                    lang,
-                    "List price {usd} / month (≈ {eur}), used while the field is empty",
-                    &[
-                        ("usd", &whole(list_usd.unwrap_or_default(), "USD")),
-                        ("eur", &whole(eur, "EUR")),
-                    ],
-                )),
-                logic::PlanPrice::Off => {
-                    desc.push(t(lang, "Left out of the comparison (0)").to_string())
-                }
-                logic::PlanPrice::User(_) | logic::PlanPrice::Unknown => {}
-            }
-            let desc = (!desc.is_empty()).then(|| s(desc.join(" · ")));
-            let error = self
-                .plan_errors
-                .get(&line.key)
-                .map(|m| note(t_.destructive, t(lang, m).to_string()));
-            items.push(item(
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        for g in &model.groups {
+            let mark = mark_avatar(
                 t_,
-                line.key.clone(),
-                desc,
-                field(
+                g.provider.glyph_letters(),
+                mark_for(&g.provider, cx),
+                false,
+            );
+            let outcome = plan_outcome(t_, lang, &g.provider, g.outcome.as_ref());
+            // The fields of the group's plans: (name, description, field).
+            let mut fields: Vec<(String, Option<String>, AnyElement)> = Vec::new();
+            for line in &g.lines {
+                let plan = line.plan.as_deref();
+                let list_usd = codenotch_core::config::list_price_usd(&line.provider, plan);
+                let list_eur = logic::list_price_eur(&settings, &line.provider, plan);
+                // An empty field uses the list price: show it as the placeholder.
+                let placeholder = list_eur.map_or_else(
+                    || format::DASH.to_string(),
+                    |eur| format!("≈ {}", logic::format_number(lang, eur.round())),
+                );
+                let input = self.ensure_plan_input(&line.key, &placeholder, window, cx);
+                let mut desc: Vec<String> = Vec::new();
+                if line.accounts > 1 {
+                    desc.push(tf(
+                        lang,
+                        "{n} accounts",
+                        &[("n", &line.accounts.to_string())],
+                    ));
+                }
+                match logic::resolve_plan_price(&settings, &line.provider, plan) {
+                    logic::PlanPrice::List(eur) => desc.push(tf(
+                        lang,
+                        "List price {usd} / month (≈ {eur})",
+                        &[
+                            ("usd", &whole(list_usd.unwrap_or_default(), "USD")),
+                            ("eur", &whole(eur, "EUR")),
+                        ],
+                    )),
+                    logic::PlanPrice::Off => {
+                        desc.push(t(lang, "Left out of the comparison (0)").to_string())
+                    }
+                    logic::PlanPrice::User(_) | logic::PlanPrice::Unknown => {}
+                }
+                let error = self
+                    .plan_errors
+                    .get(&line.key)
+                    .map(|m| note(t_.destructive, t(lang, m).to_string()));
+                let field = price_field(
+                    t_,
                     self.text_box(&input, PLAN_INPUT_W, t_).into_any_element(),
                     t(lang, "€ / month"),
                     error,
-                ),
-            ));
+                );
+                fields.push((
+                    line.key.clone(),
+                    (!desc.is_empty()).then(|| desc.join(" · ")),
+                    field.into_any_element(),
+                ));
+            }
+            let group_el = if fields.len() == 1 {
+                let (name, desc, field) = fields.pop().expect("one field");
+                plan_row(
+                    t_,
+                    Some(mark.into_any_element()),
+                    name,
+                    desc,
+                    Some(outcome),
+                    Some(field),
+                    stacked,
+                )
+            } else {
+                let mut block = div().flex().flex_col().child(plan_row(
+                    t_,
+                    Some(mark.into_any_element()),
+                    g.provider.display_name().to_string(),
+                    None,
+                    Some(outcome),
+                    None,
+                    stacked,
+                ));
+                for (name, desc, field) in fields {
+                    block = block.child(
+                        plan_row(t_, None, name, desc, None, Some(field), stacked)
+                            .pl(px(ROW_PAD_X + LOGO + PLAN_MARK_GAP))
+                            .pt(px(0.)),
+                    );
+                }
+                block
+            };
+            items.push(group_el.into_any_element());
         }
-        section(
+        if model.groups.is_empty() {
+            items.push(
+                div()
+                    .px(px(ROW_PAD_X))
+                    .py(px(12.))
+                    .text_size(px(DESC))
+                    .line_height(px(16.))
+                    .text_color(t_.muted_foreground)
+                    .child(
+                        t(lang, "Add a Claude or Codex account to compare its plan.").to_string(),
+                    )
+                    .into_any_element(),
+            );
+        }
+        items.push(
+            item(
+                t_,
+                t(lang, "1 US dollar in euros").to_string(),
+                Some(s(t(lang, "Used to show costs in euros."))),
+                price_field(
+                    t_,
+                    self.input(Field::Rate, PLAN_INPUT_W, t_).into_any_element(),
+                    "€",
+                    self.field_error(Field::Rate, t_, lang),
+                ),
+            )
+            .into_any_element(),
+        );
+        widgets::section_card(
             t_,
             t(lang, "Plans").to_string(),
-            Some(s(t(lang, "Monthly price of each plan, to compare with the API-equivalent cost. Leave empty to use the public list price when there is one, enter 0 to leave a plan out."))),
-            items.into_iter().map(IntoElement::into_any_element).collect(),
-            false,
+            Some(s(t(
+                lang,
+                "Leave a price empty to use the public list price, enter 0 to leave a plan out.",
+            ))),
+            None,
+            widgets::rows(t_, items),
         )
+        .mt(px(widgets::SECTION_GAP))
+        .children(crate::stats::uncompared_caption(lang, &model.uncompared).map(|c| caption(t_, c)))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1660,12 +1878,30 @@ impl SettingsView {
                 b.on_click(self.on_command(Command::CheckUpdate))
             }
         };
-        let update_btn = match action {
-            UpdateAction::Install => div().flex().gap(px(8.)).child(check_btn(false)).child(
-                Btn::new("update-install", t(lang, "Install update").to_string(), *t_)
-                    .primary()
-                    .on_click(self.on_command(Command::InstallUpdate)),
+        // The release page of the version on offer, as a small secondary button.
+        let notes = match &snap.update {
+            codenotch_core::UpdateState::Available {
+                notes_url: Some(url),
+                ..
+            } => Some(
+                Btn::new("update-notes", t(lang, "Notes").to_string(), *t_)
+                    .small()
+                    .on_click(self.on_command(Command::OpenUrl(url.clone()))),
             ),
+            _ => None,
+        };
+        let update_btn = match action {
+            UpdateAction::Install => div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .children(notes)
+                .child(check_btn(false))
+                .child(
+                    Btn::new("update-install", t(lang, "Install update").to_string(), *t_)
+                        .primary()
+                        .on_click(self.on_command(Command::InstallUpdate)),
+                ),
             UpdateAction::Check => div().child(check_btn(false)),
             UpdateAction::Busy => div().child(check_btn(true)),
         };
@@ -1697,7 +1933,7 @@ impl SettingsView {
                 t(lang, "New versions").to_string(),
                 Some(s(t(
                     lang,
-                    "Propose: a notification offers each new version. Install automatically: downloaded in the background and installed when CodeNotch is idle. Off: only when you check.",
+                    "Propose: an Update button appears in this window. Install automatically: downloaded in the background and installed when CodeNotch is idle. Off: only when you check.",
                 ))),
                 mode,
             )
@@ -1919,7 +2155,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .mt(px(20.))
+            .mt(px(28.))
             .child(
                 Btn::new("ob-skip", t(lang, "Skip").to_string(), *t_)
                     .kind(BtnKind::Ghost)
@@ -1960,13 +2196,8 @@ impl SettingsView {
                 }
             });
 
-        // Resolve the width cap in block layout before measuring the nested flex rows.
-        div()
-            .max_w(px(640.))
-            .w_full()
-            .mx_auto()
-            .child(body)
-            .child(footer)
+        // The column width comes from the page body (`ONBOARDING_MAX_W`, heading included).
+        div().w_full().child(body).child(footer)
     }
 }
 
@@ -1980,12 +2211,12 @@ pub(crate) struct AccountDrag {
     pub id: String,
 }
 
-/// The floating, semi-transparent copy of a card that follows the pointer while dragging.
+/// The floating copy of a row that follows the pointer while dragging (popover material).
 #[derive(Clone)]
 pub(crate) struct AccountDragPreview {
     theme: Theme,
     name: String,
-    subtitle: Option<String>,
+    plan: Option<String>,
     letters: &'static str,
     provider: ProviderKind,
     enabled: bool,
@@ -1997,23 +2228,23 @@ impl AccountDragPreview {
         let t_ = &self.theme;
         div()
             .w(px(self.width))
-            .opacity(0.88)
+            .opacity(0.94)
             .flex()
             .items_center()
-            .gap(px(16.))
-            .px(px(16.))
-            .py(px(13.))
-            .min_h(px(78.))
+            .gap(px(20.))
+            .px(px(ROW_PAD_X))
+            .py(px(14.))
+            .min_h(px(76.))
             .rounded(px(widgets::CARD_RADIUS))
             .border_1()
-            .border_color(t_.ring.opacity(0.6))
-            .bg(t_.card)
+            .border_color(t_.input)
+            .bg(t_.popover)
             .shadow_lg()
             .font_family(t_.fonts.text)
             .text_color(t_.foreground)
             .child(mark_avatar(t_, self.letters, mark, !self.enabled))
             .child(
-                fill_rest(div().flex().flex_col())
+                fill_rest(div().flex().items_baseline().gap(px(8.)))
                     .child(
                         div()
                             .text_size(px(FONT))
@@ -2022,14 +2253,13 @@ impl AccountDragPreview {
                             .truncate()
                             .child(self.name.clone()),
                     )
-                    .when_some(self.subtitle.clone(), |d, sub| {
+                    .when_some(self.plan.clone(), |d, plan| {
                         d.child(
                             div()
+                                .flex_none()
                                 .text_size(px(DESC))
-                                .line_height(px(18.))
                                 .text_color(t_.muted_foreground)
-                                .truncate()
-                                .child(sub),
+                                .child(plan),
                         )
                     }),
             )
@@ -2192,6 +2422,202 @@ impl SettingsView {
                 break;
             }
         }));
+    }
+}
+
+/// A price / rate input with its unit after it and its error under it, right-aligned.
+fn price_field(t_: &Theme, input: AnyElement, unit: &str, error: Option<Div>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(4.))
+        .child(
+            div().flex().items_center().gap(px(8.)).child(input).child(
+                div()
+                    .flex_none()
+                    .w(px(PLAN_SUFFIX_W))
+                    .text_size(px(CAPTION))
+                    .text_color(t_.muted_foreground)
+                    .child(unit.to_string()),
+            ),
+        )
+        .children(error)
+}
+
+/// One row of the "Plans" surface: the mark (or nothing, for a plan under its provider), the
+/// name over its description, the outcome in the middle and the field column on the right
+/// (kept empty when there is no field, so every outcome ends at the same edge). `stacked`
+/// (narrow page): the outcome goes under the name, the field stays on the right.
+fn plan_row(
+    t_: &Theme,
+    mark: Option<AnyElement>,
+    name: String,
+    desc: Option<String>,
+    outcome: Option<AnyElement>,
+    field: Option<AnyElement>,
+    stacked: bool,
+) -> Div {
+    let text = fill_rest(div().flex().flex_col().gap(px(2.)))
+        .child(
+            div()
+                .text_size(px(FONT))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t_.foreground)
+                .truncate()
+                .child(name),
+        )
+        .when_some(desc, |d, desc| {
+            d.child(
+                div()
+                    .text_size(px(DESC))
+                    .line_height(px(16.))
+                    .text_color(t_.muted_foreground)
+                    .child(desc),
+            )
+        });
+    let has_mark = mark.is_some();
+    let name_col = div()
+        .flex()
+        .items_center()
+        .gap(px(PLAN_MARK_GAP))
+        .min_w(px(0.))
+        .children(mark)
+        .child(text);
+    let field_col = div()
+        .flex_none()
+        .w(px(PLAN_FIELD_COL_W))
+        .flex()
+        .justify_end()
+        .children(field);
+    let row = div().px(px(ROW_PAD_X)).py(px(12.));
+    if stacked {
+        row.flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(fill_rest(name_col))
+                    .child(field_col),
+            )
+            .children(outcome.map(|o| {
+                div()
+                    .when(has_mark, |d| d.pl(px(LOGO + PLAN_MARK_GAP)))
+                    .child(o)
+            }))
+    } else {
+        row.flex()
+            .items_center()
+            .gap(px(24.))
+            .min_h(px(56.))
+            .child(name_col.flex_none().w(px(PLAN_NAME_W)))
+            .child(fill_rest(div()).children(outcome))
+            .child(field_col)
+    }
+}
+
+/// Used vs paid of one provider: "€412 used · ≈ €180 paid" with the "×2.3" on the right, and
+/// under them a 6 px meter whose track is the plan price, filled to min(used / paid, 1) —
+/// green once the plan pays off, neutral below. "—" before there are figures; no meter without
+/// a plan price. A paid amount from list prices explains itself in a hover card.
+fn plan_outcome(
+    t_: &Theme,
+    lang: Lang,
+    provider: &ProviderKind,
+    outcome: Option<&logic::PlanOutcome>,
+) -> AnyElement {
+    let Some(o) = outcome else {
+        return div()
+            .text_size(px(DESC))
+            .text_color(t_.muted_foreground)
+            .child(format::DASH)
+            .into_any_element();
+    };
+    let (main, ratio) = crate::stats::plan_outcome_text(lang, o);
+    let fill = o.fill();
+    let meter = o.paid_eur.is_some().then(|| {
+        div()
+            .h(px(PLAN_METER_H))
+            .w_full()
+            .rounded_full()
+            .bg(t_.muted)
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .w(gpui::relative(fill))
+                    .min_w(px(if fill > 0.0 { 3. } else { 0. }))
+                    .bg(if o.pays_off() {
+                        t_.success
+                    } else {
+                        codenotch_ui_kit::theme::lerp(
+                            t_.card,
+                            t_.foreground,
+                            if t_.dark { 0.55 } else { 0.45 },
+                        )
+                    }),
+            )
+    });
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .font(tabular(t_))
+                .text_size(px(DESC))
+                .line_height(px(16.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(t_.muted_foreground)
+                        .child(main),
+                )
+                .children(ratio.map(|r| {
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t_.foreground)
+                        .child(r)
+                })),
+        )
+        .children(meter);
+    if o.list_price {
+        codenotch_ui_kit::HoverTip::new(
+            eid("plan-tip", provider.id()),
+            *t_,
+            body,
+            codenotch_ui_kit::TipContent::new(
+                t(lang, "Estimated from public list prices").to_string(),
+                vec![
+                    codenotch_ui_kit::TipRow::new(
+                        t(lang, "Plans without a price of yours").to_string(),
+                        tf(
+                            lang,
+                            "list price, {date}",
+                            &[("date", codenotch_core::config::LIST_PRICES_AS_OF)],
+                        ),
+                    ),
+                    codenotch_ui_kit::TipRow::new(
+                        t(lang, "To leave a plan out").to_string(),
+                        t(lang, "enter 0").to_string(),
+                    ),
+                ],
+            ),
+        )
+        .into_any_element()
+    } else {
+        body.into_any_element()
     }
 }
 

@@ -1,8 +1,9 @@
 //! Pure tray content: menu entries, tooltip and menu-id ↔ event mapping. No Win32 here;
 //! everything is unit-tested.
 //!
-//! The menu is fixed: Refresh all, Settings…, Game mode (check mark = `settings.game_mode`),
-//! a separator, Quit CodeNotch. Usage figures live in the tooltip and the notch.
+//! The menu: "Update to 1.2.0" and a separator while a newer version is on offer, then Refresh
+//! all, Settings…, Game mode (check mark = `settings.game_mode`), a separator, Quit CodeNotch.
+//! Usage figures live in the tooltip and the notch.
 
 use super::TrayEvent;
 use codenotch_core::format;
@@ -16,12 +17,14 @@ pub static FR: &[(&str, &str)] = &[
     ("Settings…", "Réglages…"),
     ("Game mode", "Mode jeu"),
     ("Quit CodeNotch", "Quitter CodeNotch"),
+    ("Update to {version}", "Mettre à jour vers {version}"),
 ];
 
 pub const ID_REFRESH_ALL: &str = "refresh-all";
 pub const ID_SETTINGS: &str = "settings";
 pub const ID_GAME_MODE: &str = "game-mode";
 pub const ID_QUIT: &str = "quit";
+pub const ID_UPDATE: &str = "update";
 
 /// Longest tooltip Windows shows (`NOTIFYICONDATAW::szTip` is 128 UTF-16 units incl. NUL).
 pub const TOOLTIP_MAX_UNITS: usize = 127;
@@ -81,9 +84,24 @@ pub fn account_label(view: &AccountView) -> &str {
 }
 
 /// The whole menu, top to bottom. The game-mode check mark follows the config switch only
-/// (a game detected in front is not shown).
+/// (a game detected in front is not shown). "Update to …" leads while a newer version is on
+/// offer (`Snapshot::update_version`, the settings window's Update button) and no check,
+/// download or install runs; it opens the settings window.
 pub fn menu_model(snapshot: &Snapshot, lang: Lang) -> Vec<MenuEntry> {
-    vec![
+    let mut entries = Vec::new();
+    if let Some(version) = snapshot
+        .update_version
+        .as_deref()
+        .filter(|_| !snapshot.update.is_busy())
+    {
+        let text = codenotch_core::i18n::fill(
+            tr_in(lang, "Update to {version}", FR),
+            &[("version", version)],
+        );
+        entries.push(item(ID_UPDATE, text));
+        entries.push(MenuEntry::Separator);
+    }
+    entries.extend([
         item(ID_REFRESH_ALL, t(lang, "Refresh all")),
         item(ID_SETTINGS, t(lang, "Settings…")),
         MenuEntry::Check {
@@ -93,7 +111,8 @@ pub fn menu_model(snapshot: &Snapshot, lang: Lang) -> Vec<MenuEntry> {
         },
         MenuEntry::Separator,
         item(ID_QUIT, t(lang, "Quit CodeNotch")),
-    ]
+    ]);
+    entries
 }
 
 /// Menu id → event. Unknown ids give `None`.
@@ -103,6 +122,7 @@ pub fn event_for_id(id: &str) -> Option<TrayEvent> {
         ID_SETTINGS => Some(TrayEvent::OpenSettings),
         ID_GAME_MODE => Some(TrayEvent::ToggleGameMode),
         ID_QUIT => Some(TrayEvent::Quit),
+        ID_UPDATE => Some(TrayEvent::OpenUpdate),
         _ => None,
     }
 }
@@ -179,9 +199,16 @@ mod tests {
             .collect()
     }
 
+    /// The demo snapshot without its update on offer.
+    fn demo_without_update() -> Snapshot {
+        let mut snap = Snapshot::demo_at(NOW);
+        snap.update_version = None;
+        snap
+    }
+
     #[test]
     fn menu_is_the_fixed_action_list() {
-        let snap = Snapshot::demo_at(NOW);
+        let snap = demo_without_update();
         assert_eq!(
             texts(&menu_model(&snap, Lang::En)),
             [
@@ -199,7 +226,7 @@ mod tests {
 
     #[test]
     fn french_menu() {
-        let snap = Snapshot::demo_at(NOW);
+        let snap = demo_without_update();
         assert_eq!(
             texts(&menu_model(&snap, Lang::Fr)),
             [
@@ -245,6 +272,7 @@ mod tests {
         assert_eq!(event_for_id("settings"), Some(TrayEvent::OpenSettings));
         assert_eq!(event_for_id("game-mode"), Some(TrayEvent::ToggleGameMode));
         assert_eq!(event_for_id("quit"), Some(TrayEvent::Quit));
+        assert_eq!(event_for_id("update"), Some(TrayEvent::OpenUpdate));
         assert_eq!(event_for_id("refresh:acc-1"), None);
         assert_eq!(event_for_id("nonsense"), None);
     }
@@ -294,6 +322,62 @@ mod tests {
             tooltip_text(&small),
             "CodeNotch — Claude · perso 61% · Codex 23%"
         );
+    }
+
+    #[test]
+    fn update_entry_leads_while_a_version_is_on_offer_and_nothing_runs() {
+        use codenotch_core::UpdateState;
+        let mut snap = Snapshot::demo_at(NOW);
+        snap.update = UpdateState::Idle;
+        snap.update_version = None;
+        let plain = menu_model(&snap, Lang::En);
+        assert_eq!(texts(&plain)[0], "Refresh all");
+        snap.update_version = Some("0.3.0".into());
+        snap.update = UpdateState::Available {
+            version: "0.3.0".into(),
+            notes: String::new(),
+            notes_url: None,
+            forced: false,
+            manual: false,
+        };
+        let menu = menu_model(&snap, Lang::En);
+        assert_eq!(
+            &texts(&menu)[..3],
+            ["Update to 0.3.0", "---", "Refresh all"]
+        );
+        assert!(matches!(&menu[0], MenuEntry::Item { id, .. } if id == ID_UPDATE));
+        assert_eq!(
+            texts(&menu_model(&snap, Lang::Fr))[0],
+            "Mettre à jour vers 0.3.0"
+        );
+        // Kept through a failure or a dev dry run (the version is still on offer)...
+        for state in [
+            UpdateState::Failed {
+                message: "offline".into(),
+                manual: true,
+            },
+            UpdateState::DevDownloaded {
+                version: "0.3.0".into(),
+            },
+        ] {
+            snap.update = state;
+            assert_eq!(texts(&menu_model(&snap, Lang::En))[0], "Update to 0.3.0");
+        }
+        // ...hidden while a check, download or install runs.
+        for state in [
+            UpdateState::Checking { manual: false },
+            UpdateState::Downloading {
+                version: "0.3.0".into(),
+                progress: 40,
+                forced: false,
+            },
+            UpdateState::Installing {
+                version: "0.3.0".into(),
+            },
+        ] {
+            snap.update = state;
+            assert_eq!(menu_model(&snap, Lang::En), plain);
+        }
     }
 
     #[test]

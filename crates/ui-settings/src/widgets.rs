@@ -1,70 +1,107 @@
-//! Private controls drawn with gpui primitives in the shadcn/ui style (v4, "neutral"): Switch
-//! 36 × 20, Select (outline trigger + popover list with a check mark), Button (default /
-//! outline / ghost / destructive), "…" dropdown menu, cards, navigation glyphs. Colours come
-//! from [`Theme`] (both appearances); the window keeps the Windows layout (caption buttons,
-//! left navigation, a card per setting).
+//! Private controls drawn with gpui primitives, one family in T3 Code's visual language:
+//! Switch (30 × 18, blue when on), Select (outline trigger + popover list with a check mark),
+//! Segmented (a quiet well with a raised chip), Button (primary blue / outline / ghost /
+//! destructive), "…" dropdown menu, flat sections (a title on the page and one raised surface
+//! of hairline-divided rows), Lucide icons. Colours come from [`Theme`] (both appearances); the
+//! window keeps the Windows layout (caption buttons, left navigation).
 //!
 //! Why not gpui-component's `Switch`/`Button`/`Select`: in 0.5.0 the switch takes no keyboard
 //! focus and all of them use their own sizes/colours. These take focus (Tab), react to
-//! Enter/Space (gpui turns them into clicks on a focused element) and draw the shadcn focus
-//! ring (3 px, `ring` at 50 %) only after keyboard navigation
+//! Enter/Space (gpui turns them into clicks on a focused element) and draw the focus ring
+//! (2 px of the primary, 1 px off the control) only after keyboard navigation
 //! ([`codenotch_ui_kit::controls::focus_visible`]).
 
 use codenotch_ui_kit::controls::focus_visible;
 use codenotch_ui_kit::Theme;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, div, px, App, AppContext, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, RenderOnce, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, px, App, AppContext, Div, ElementId, FocusHandle, Font, FontFeatures,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub type OnBool = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub type OnIndex = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub type OnClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Body text size (`text-sm`).
+/// Page heading (semibold sentence).
+pub const HEADING: f32 = 20.0;
+/// Section title (semibold).
+pub const TITLE: f32 = 16.0;
+/// Body text size.
 pub const FONT: f32 = 14.0;
-/// Description text size under a setting's label.
-pub const DESC: f32 = 13.0;
-/// Small text (statuses, captions, chart labels).
+/// Secondary text: descriptions under a setting's label, row details.
+pub const DESC: f32 = 12.0;
+/// Small text (statuses, captions, chart labels). Nothing is drawn smaller.
 pub const CAPTION: f32 = 12.0;
 /// Corner radius of controls (buttons, inputs, selects, popovers, nav items).
 pub const RADIUS: f32 = 8.0;
-/// Corner radius of menu / list items inside a popover.
+/// Corner radius of small things: menu / list items, tooltips, segmented chips.
 pub const ITEM_RADIUS: f32 = 6.0;
-/// Corner radius of cards (`rounded-xl`).
+/// Corner radius of the raised surface holding a section's rows (the rows inside are square).
 pub const CARD_RADIUS: f32 = 12.0;
-/// Standard control height (`h-9`).
-pub const CONTROL_H: f32 = 36.0;
-/// Small control height (`h-8`): icon buttons, menu items.
-pub const CONTROL_H_SM: f32 = 32.0;
+/// Standard control height: buttons, selects, inputs.
+pub const CONTROL_H: f32 = 32.0;
+/// Small control height: icon buttons in rows, menu items.
+pub const CONTROL_H_SM: f32 = 28.0;
 /// Select trigger width range (it sizes to its longest choice in between).
 pub const COMBO_MIN_W: f32 = 120.0;
 pub const COMBO_MAX_W: f32 = 240.0;
-/// Width of the focus ring (`ring-[3px]`).
-const RING_W: f32 = 3.0;
+/// Space between two sections of a page.
+pub const SECTION_GAP: f32 = 32.0;
+/// Space between a section's title and its surface.
+pub const TITLE_GAP: f32 = 10.0;
+/// Side padding of a row inside a surface.
+pub const ROW_PAD_X: f32 = 16.0;
+/// Icon size (Lucide, as T3 Code draws them).
+pub const ICON: f32 = 16.0;
+/// Focus ring: stroke and its distance from the control.
+const RING_W: f32 = 2.0;
+const RING_GAP: f32 = 1.0;
 
-/// Segoe Fluent Icons code points.
+/// The settings text font with tabular numerals (figures keep their width as they change).
+pub fn tabular(t: &Theme) -> Font {
+    Font {
+        features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
+        ..gpui::font(t.fonts.text)
+    }
+}
+
+/// Lucide icon names (bundled by `codenotch_ui_kit::assets`), and the Segoe glyphs kept for
+/// the native window caption buttons.
 pub mod glyph {
-    pub const ACCOUNTS: &str = "\u{E77B}";
-    pub const APPEARANCE: &str = "\u{E790}";
-    pub const NOTIFICATIONS: &str = "\u{EA8F}";
-    pub const ANALYTICS: &str = "\u{E9D2}";
-    /// People.
-    pub const TEAMS: &str = "\u{E716}";
-    pub const GENERAL: &str = "\u{E713}";
-    pub const QUIT: &str = "\u{E7E8}";
-    pub const CHEVRON_DOWN: &str = "\u{E70D}";
-    pub const CHECK: &str = "\u{E73E}";
-    pub const MORE: &str = "\u{E712}";
+    pub const ACCOUNTS: &str = "user-round";
+    pub const APPEARANCE: &str = "palette";
+    pub const NOTIFICATIONS: &str = "bell";
+    pub const ANALYTICS: &str = "chart-column";
+    pub const TEAMS: &str = "users";
+    pub const GENERAL: &str = "settings-2";
+    pub const QUIT: &str = "power";
+    /// The sidebar's update button.
+    pub const UPDATE: &str = "download";
+    pub const CHEVRON_DOWN: &str = "chevron-down";
+    pub const CHECK: &str = "check";
+    pub const MORE: &str = "ellipsis";
+    pub const ERROR: &str = "circle-alert";
+    pub const REFRESH: &str = "refresh-cw";
+    pub const SIDEBAR: &str = "panel-left";
+    /// Segoe Fluent Icons code points of the caption buttons.
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";
     pub const RESTORE: &str = "\u{E923}";
     pub const CLOSE: &str = "\u{E8BB}";
-    pub const ERROR: &str = "\u{E783}";
-    pub const REFRESH: &str = "\u{E72C}";
+}
+
+/// A Lucide icon, `size` px square, in `color` (an SVG takes no colour from its parent: give
+/// it a `group_hover` to follow a hovered row).
+pub fn icon(name: &str, size: f32, color: Hsla) -> gpui::Svg {
+    gpui::svg()
+        .path(codenotch_ui_kit::assets::icon_path(name))
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
 }
 
 /// Focus handle kept across frames for an element id.
@@ -89,19 +126,36 @@ fn child_id(parent: &ElementId, name: impl Into<SharedString>) -> ElementId {
     ElementId::NamedChild(Box::new(parent.clone()), name.into())
 }
 
-/// The shadcn focus ring: 3 px of `ring` at 50 % just outside an element with corner `radius`.
-/// An absolutely positioned overlay, so it never changes the element's size (a margin-based
-/// ring once made taffy measure flex rows holding such a control as 0 px wide).
+/// The focus ring: 2 px of the primary, 1 px outside an element with corner `radius` (3:1 or
+/// better on every surface). An absolutely positioned overlay, so it never changes the
+/// element's size (a margin-based ring once made taffy measure flex rows holding such a control
+/// as 0 px wide).
 pub fn focus_ring(t: &Theme, radius: f32) -> Div {
+    let out = RING_W + RING_GAP;
     div()
         .absolute()
-        .top(px(-RING_W))
-        .left(px(-RING_W))
-        .right(px(-RING_W))
-        .bottom(px(-RING_W))
+        .top(px(-out))
+        .left(px(-out))
+        .right(px(-out))
+        .bottom(px(-out))
         .border(px(RING_W))
-        .rounded(px(radius + RING_W))
-        .border_color(t.ring.opacity(0.5))
+        .rounded(px(radius + out))
+        .border_color(t.ring)
+}
+
+/// The focus ring of a text box: 3 px of the primary at 24 %, flush around its border (which
+/// turns to the primary itself).
+pub fn input_ring(t: &Theme, radius: f32) -> Div {
+    const W: f32 = 3.0;
+    div()
+        .absolute()
+        .top(px(-W))
+        .left(px(-W))
+        .right(px(-W))
+        .bottom(px(-W))
+        .border(px(W))
+        .rounded(px(radius + W))
+        .border_color(t.ring.opacity(0.24))
 }
 
 /// Wrap `control` so the focus ring can be drawn around it when `shown`.
@@ -120,8 +174,8 @@ fn framed(
         .when(shown, |d| d.child(focus_ring(t, radius)))
 }
 
-/// A popover surface (dropdown lists, menus): popover fill, 1 px border, 8 px radius,
-/// `shadow-md`, 4 px padding.
+/// A popover surface (dropdown lists, menus): opaque popover fill, a 10 % text-colour
+/// outline, 8 px radius, a soft shadow, 4 px padding.
 fn popover(t: &Theme, id: ElementId) -> Stateful<Div> {
     div()
         .id(id)
@@ -131,14 +185,14 @@ fn popover(t: &Theme, id: ElementId) -> Stateful<Div> {
         .p(px(4.))
         .rounded(px(RADIUS))
         .border_1()
-        .border_color(t.border)
+        .border_color(t.popover_border)
         .bg(t.popover)
-        .shadow_md()
+        .shadow_lg()
         .font_family(t.fonts.text)
         .text_color(t.foreground)
 }
 
-/// One item of a popover list: 32 px, 6 px radius, accent fill on hover.
+/// One item of a popover list: 28 px, 6 px radius, the accent fill on hover.
 fn popover_item(t: &Theme, id: ElementId) -> Stateful<Div> {
     div()
         .id(id)
@@ -157,14 +211,14 @@ fn popover_item(t: &Theme, id: ElementId) -> Stateful<Div> {
 // Switch
 // ---------------------------------------------------------------------------------------------
 
-/// shadcn Switch: 36 × 20 fully rounded track, 16 px thumb 2 px in. Checked: `primary` track,
-/// thumb in the background colour. Unchecked: `input` track, thumb in the background colour
-/// (light) or the foreground (dark). No On/Off text.
+/// Switch: 30 × 18 fully rounded track, 14 px thumb 2 px in. On: the blue primary. Off: the
+/// control-border tone. The same light thumb in both; its side says on / off. No On/Off text.
 #[derive(IntoElement)]
 pub struct Toggle {
     id: ElementId,
     on: bool,
     disabled: bool,
+    small: bool,
     theme: Theme,
     on_change: Option<OnBool>,
 }
@@ -175,12 +229,18 @@ impl Toggle {
             id: id.into(),
             on,
             disabled: false,
+            small: false,
             theme,
             on_change: None,
         }
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// Kept for call sites listing switches in a column: the switch has one size.
+    pub fn small(mut self) -> Self {
+        self.small = true;
         self
     }
     pub fn on_change(mut self, f: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
@@ -191,11 +251,20 @@ impl Toggle {
 
 /// Track and thumb colours of a switch.
 fn switch_colors(t: &Theme, on: bool) -> (Hsla, Hsla) {
-    match (on, t.dark) {
-        (true, _) => (t.primary, t.background),
-        (false, false) => (t.input, t.background),
-        (false, true) => (t.input, t.foreground),
+    let thumb = gpui::white();
+    if on {
+        (t.primary, thumb)
+    } else {
+        (switch_off_track(t), thumb)
     }
+}
+
+/// The off track: the control border tone, flattened on the raised surface.
+pub(crate) fn switch_off_track(t: &Theme) -> Hsla {
+    let mut input = t.input;
+    let a = input.a;
+    input.a = 1.0;
+    codenotch_ui_kit::theme::lerp(t.card, input, if t.dark { (a * 2.0).min(1.0) } else { a })
 }
 
 impl RenderOnce for Toggle {
@@ -206,25 +275,26 @@ impl RenderOnce for Toggle {
         let focus = focus_for(&self.id, window, cx);
         let shown = enabled && shows_focus(&focus, window, cx);
         let (track_c, thumb_c) = switch_colors(&t, on);
+        let (w, h) = (30., 18.);
+        let knob = h - 4.;
         let track = div()
-            .w(px(36.))
-            .h(px(20.))
+            .w(px(w))
+            .h(px(h))
             .rounded_full()
             .relative()
             .flex_shrink_0()
             .bg(track_c)
-            .when(t.card_shadow, |d| d.shadow_xs())
+            .when(enabled, |d| d.hover(|s| s.opacity(0.92)))
             .child(
                 div()
                     .absolute()
                     .top(px(2.))
-                    .left(px(if on { 18. } else { 2. }))
-                    .size(px(16.))
+                    .left(px(if on { w - knob - 2. } else { 2. }))
+                    .size(px(knob))
                     .rounded_full()
-                    .bg(thumb_c)
-                    .when(!t.dark || on, |d| d.shadow_xs()),
+                    .bg(thumb_c),
             );
-        framed(div().id(self.id.clone()), &t, shown, 10., track)
+        framed(div().id(self.id.clone()), &t, shown, h / 2., track)
             .when(self.disabled, |d| d.opacity(0.5))
             .when(enabled, |d| {
                 d.track_focus(&focus.tab_stop(true)).cursor_pointer()
@@ -239,7 +309,7 @@ impl RenderOnce for Toggle {
 // Select
 // ---------------------------------------------------------------------------------------------
 
-/// shadcn Select: an outline trigger (36 px, 8 px radius, `input` border, chevron) with the
+/// Select: an outline trigger (32 px, 8 px radius, `input` border, chevron) with the
 /// current choice; the list opens below in a popover, the chosen item marked with a check.
 /// Up/Down/Home/End change the choice while it is focused (open or closed); Enter/Space
 /// open/close it; Escape closes it.
@@ -327,9 +397,8 @@ impl RenderOnce for ComboBox {
             .pr(px(10.))
             .rounded(px(RADIUS))
             .border_1()
-            .border_color(if shown || open { t.ring } else { t.input })
+            .border_color(if open { t.ring } else { t.input })
             .bg(t.control)
-            .when(t.card_shadow, |d| d.shadow_xs())
             .text_size(px(FONT))
             .text_color(t.foreground)
             .whitespace_nowrap()
@@ -349,14 +418,11 @@ impl RenderOnce for ComboBox {
                         ),
                 ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(t.fonts.icons)
-                    .text_size(px(12.))
-                    .text_color(t.muted_foreground)
-                    .child(glyph::CHEVRON_DOWN),
-            );
+            .child(icon(
+                glyph::CHEVRON_DOWN,
+                14.,
+                t.muted_foreground.opacity(0.7),
+            ));
 
         let menu = open.then(|| {
             let close = open_state.clone();
@@ -391,9 +457,7 @@ impl RenderOnce for ComboBox {
                                     .bottom_0()
                                     .flex()
                                     .items_center()
-                                    .font_family(t.fonts.icons)
-                                    .text_size(px(12.))
-                                    .child(glyph::CHECK),
+                                    .child(icon(glyph::CHECK, ICON, t.foreground)),
                             )
                         })
                         .on_click(move |_, window, cx| {
@@ -474,10 +538,10 @@ impl RenderOnce for ComboBox {
 // Toggle group
 // ---------------------------------------------------------------------------------------------
 
-/// shadcn ToggleGroup (`variant="outline"`, `type="single"`): one outlined `rounded-md` group
-/// (`input` border, `shadow-xs` in light) of items split by 1 px borders; the selected item has
-/// the `accent` fill and medium text, the others are plain with an accent hover. Tab focuses
-/// the group; Left/Right/Home/End move the choice; a click on the selected item does nothing.
+/// Segmented control (one choice among a few): a quiet well (the control border tone at 40 %,
+/// 8 px radius, 2 px inset) holding the choices; the selected one is a raised chip (white with
+/// a soft shadow in light, the control tone in dark), the others muted text with a hover fill. Tab focuses the group;
+/// Left/Right/Home/End move the choice; a click on the selected item does nothing.
 #[derive(IntoElement)]
 pub struct Segmented {
     id: ElementId,
@@ -504,7 +568,7 @@ impl Segmented {
             on_change: None,
         }
     }
-    /// 32 px tall (`size="sm"`) instead of 36.
+    /// [`CONTROL_H_SM`] tall instead of [`CONTROL_H`].
     pub fn small(mut self) -> Self {
         self.small = true;
         self
@@ -523,15 +587,19 @@ impl RenderOnce for Segmented {
         let h = if self.small { CONTROL_H_SM } else { CONTROL_H };
         let n = self.labels.len();
         let selected = self.selected;
-        let inner = RADIUS - 1.0;
+        let (chip, hover) = if t.dark {
+            (t.input.opacity(0.72), t.input.opacity(0.32))
+        } else {
+            (t.card, t.card.opacity(0.55))
+        };
         let mut group = div()
             .flex()
             .items_center()
+            .gap(px(2.))
             .h(px(h))
+            .p(px(2.))
             .rounded(px(RADIUS))
-            .border_1()
-            .border_color(t.input)
-            .when(t.card_shadow, |d| d.shadow_xs());
+            .bg(t.input.opacity(0.4));
         for (i, label) in self.labels.into_iter().enumerate() {
             let on = selected == Some(i);
             let handler = self.on_change.clone();
@@ -542,19 +610,18 @@ impl RenderOnce for Segmented {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(if self.small { 12. } else { 16. }))
-                    .text_size(px(FONT))
+                    .px(px(if self.small { 10. } else { 12. }))
+                    .rounded(px(ITEM_RADIUS))
+                    .text_size(px(if self.small { DESC } else { FONT }))
+                    .font_weight(FontWeight::MEDIUM)
                     .whitespace_nowrap()
-                    .text_color(t.foreground)
                     .cursor_pointer()
-                    .when(i > 0, |d| d.border_l_1().border_color(t.input))
-                    .when(i == 0, |d| d.rounded_l(px(inner)))
-                    .when(i + 1 == n, |d| d.rounded_r(px(inner)))
                     .map(|d| {
                         if on {
-                            d.bg(t.accent).font_weight(FontWeight::MEDIUM)
+                            d.bg(chip).shadow_xs().text_color(t.foreground)
                         } else {
-                            d.hover(|s| s.bg(t.accent.opacity(0.6)))
+                            d.text_color(t.muted_foreground)
+                                .hover(|s| s.bg(hover).text_color(t.foreground))
                         }
                     })
                     .when_some(handler.filter(|_| !on), |d, f| {
@@ -593,13 +660,15 @@ impl RenderOnce for Segmented {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BtnKind {
-    /// `variant="outline"`: control fill, `input` border, accent on hover.
+    /// Secondary: an outline (`input` border, the control fill), the accent fill on hover.
     Outline,
-    /// `variant="default"`: primary fill.
+    /// The view's one primary action: blue fill.
     Primary,
-    /// `variant="destructive"`: destructive fill, white text.
+    /// A destructive action among others: the outline with destructive text.
     Destructive,
-    /// `variant="ghost"`: transparent, accent on hover.
+    /// The confirming button of a destructive dialog: destructive fill.
+    DestructiveSolid,
+    /// No frame, a quiet fill on hover.
     Ghost,
 }
 
@@ -613,7 +682,7 @@ pub struct Btn {
     on_click: Option<OnClick>,
     /// Square icon button: `label` is the accessible name shown as a tooltip.
     icon: Option<&'static str>,
-    /// 32 px (`size="sm"`) instead of 36.
+    /// [`CONTROL_H_SM`] tall instead of [`CONTROL_H`].
     small: bool,
     /// Focus handle owned by the caller (to focus the button from code), instead of a keyed one.
     focus: Option<FocusHandle>,
@@ -633,13 +702,12 @@ impl Btn {
             focus: None,
         }
     }
-    /// 32 px tall (an icon button 32 × 32), as in a header bar.
+    /// [`CONTROL_H_SM`] tall (a square icon button), as in a header bar.
     pub fn small(mut self) -> Self {
         self.small = true;
         self
     }
-    /// Square 36 x 36 icon button showing `glyph` (an icon-font code point); the label becomes
-    /// its tooltip.
+    /// Square icon button showing the Lucide icon `glyph`; the label becomes its tooltip.
     pub fn icon(mut self, glyph: &'static str) -> Self {
         self.icon = Some(glyph);
         self
@@ -667,26 +735,55 @@ impl Btn {
     }
 }
 
-/// (fill, hover fill, text, border) of a button variant.
-fn button_colors(t: &Theme, kind: BtnKind) -> (Hsla, Hsla, Hsla, Option<Hsla>) {
+/// Colours of a button variant in its four states.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BtnColors {
+    pub fill: Hsla,
+    pub hover: Hsla,
+    pub pressed: Hsla,
+    pub text: Hsla,
+    pub border: Option<Hsla>,
+}
+
+/// Colours of a button variant.
+pub(crate) fn button_colors(t: &Theme, kind: BtnKind) -> BtnColors {
     let clear = gpui::transparent_black();
     match kind {
-        BtnKind::Outline => (t.control, t.control_hover, t.foreground, Some(t.input)),
-        BtnKind::Primary => (
-            t.primary,
-            t.primary.opacity(0.9),
-            t.primary_foreground,
-            None,
-        ),
-        BtnKind::Destructive => {
-            let fill = if t.dark {
-                t.destructive.opacity(0.6)
-            } else {
-                t.destructive
-            };
-            (fill, fill.opacity(0.9), gpui::white(), None)
-        }
-        BtnKind::Ghost => (clear, t.accent, t.foreground, None),
+        BtnKind::Outline => BtnColors {
+            fill: t.control,
+            hover: t.control_hover,
+            pressed: t.accent,
+            text: t.foreground,
+            border: Some(t.input),
+        },
+        BtnKind::Primary => BtnColors {
+            fill: t.primary,
+            hover: t.primary_hover,
+            pressed: t.primary_active,
+            text: t.primary_foreground,
+            border: None,
+        },
+        BtnKind::Destructive => BtnColors {
+            fill: t.control,
+            hover: t.destructive.opacity(0.08),
+            pressed: t.destructive.opacity(0.14),
+            text: t.destructive,
+            border: Some(t.input),
+        },
+        BtnKind::DestructiveSolid => BtnColors {
+            fill: t.destructive_fill,
+            hover: t.destructive_fill.opacity(0.9),
+            pressed: codenotch_ui_kit::theme::lerp(t.destructive_fill, gpui::black(), 0.12),
+            text: t.primary_foreground,
+            border: None,
+        },
+        BtnKind::Ghost => BtnColors {
+            fill: clear,
+            hover: t.accent,
+            pressed: t.accent,
+            text: t.foreground,
+            border: None,
+        },
     }
 }
 
@@ -699,7 +796,7 @@ impl RenderOnce for Btn {
             None => focus_for(&self.id, window, cx),
         };
         let shown = enabled && shows_focus(&focus, window, cx);
-        let (fill, hover, fg, stroke) = button_colors(&t, self.kind);
+        let c = button_colors(&t, self.kind);
         let h = if self.small { CONTROL_H_SM } else { CONTROL_H };
         let control = div()
             .id(child_id(&self.id, "face"))
@@ -707,25 +804,23 @@ impl RenderOnce for Btn {
             .items_center()
             .justify_center()
             .h(px(h))
-            .px(px(16.))
+            .px(px(12.))
             .text_size(px(FONT))
             .font_weight(FontWeight::MEDIUM)
             .rounded(px(RADIUS))
-            .bg(fill)
-            .text_color(fg)
+            .bg(c.fill)
+            .text_color(c.text)
             .whitespace_nowrap()
-            .when_some(stroke, |d, s| d.border_1().border_color(s))
-            .when(t.card_shadow && self.kind != BtnKind::Ghost, |d| {
-                d.shadow_xs()
-            })
-            .when(enabled, |d| d.hover(|s| s.bg(hover)));
+            .when_some(c.border, |d, s| d.border_1().border_color(s))
+            .when(enabled, |d| {
+                d.hover(|s| s.bg(c.hover)).active(|s| s.bg(c.pressed))
+            });
+        let group: SharedString = format!("btn-{:?}", self.id).into();
         let control = match self.icon {
-            Some(glyph) => control
-                .w(px(h))
-                .px(px(0.))
-                .font_family(t.fonts.icons)
-                .text_size(px(14.))
-                .child(glyph),
+            Some(glyph) => control.group(group.clone()).w(px(h)).px(px(0.)).child(
+                icon(glyph, ICON, t.muted_foreground)
+                    .group_hover(group, |s| s.text_color(t.foreground)),
+            ),
             None => control.child(self.label.clone()),
         };
         let tip = self.icon.map(|_| self.label.clone());
@@ -793,7 +888,7 @@ impl MenuEntry {
     }
 }
 
-/// shadcn Tooltip: inverted colours (foreground fill, background text), 12 px, 6 px radius.
+/// Tooltip bubble in the popover material (see `codenotch_ui_kit::tooltip::plain_tip`).
 struct TipView {
     text: SharedString,
     theme: Theme,
@@ -803,24 +898,27 @@ impl gpui::Render for TipView {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div()
-            .px(px(12.))
-            .py(px(6.))
+            .px(px(8.))
+            .py(px(4.))
             .rounded(px(ITEM_RADIUS))
-            .bg(t.foreground)
+            .border_1()
+            .border_color(t.popover_border)
+            .bg(t.popover)
+            .shadow_md()
             .font_family(t.fonts.text)
             .text_size(px(CAPTION))
-            .text_color(t.background)
+            .text_color(t.foreground)
             .child(self.text.clone())
     }
 }
 
-/// A shadcn tooltip view for `.tooltip(…)`.
+/// A tooltip view for `.tooltip(…)`.
 pub fn tip_view(text: impl Into<SharedString>, theme: Theme, cx: &mut App) -> gpui::AnyView {
     let text = text.into();
     cx.new(|_| TipView { text, theme }).into()
 }
 
-/// Ghost 32 × 32 "More options" icon button (glyph E712) opening a dropdown menu under it,
+/// Ghost square "More options" icon button (Lucide ellipsis) opening a dropdown menu under it,
 /// right-aligned to the button. Enter/Space open/close it, Escape or a click outside closes
 /// it, a click on an entry runs it and closes the menu.
 #[derive(IntoElement)]
@@ -864,12 +962,22 @@ impl RenderOnce for MoreMenu {
             .justify_center()
             .size(px(CONTROL_H_SM))
             .rounded(px(RADIUS))
-            .font_family(t.fonts.icons)
-            .text_size(px(16.))
-            .text_color(t.foreground)
+            .group("more-face")
             .when(open, |d| d.bg(t.accent))
             .hover(|s| s.bg(t.accent))
-            .child(glyph::MORE);
+            .active(|s| s.bg(t.accent))
+            .child(
+                icon(
+                    glyph::MORE,
+                    ICON,
+                    if open {
+                        t.foreground
+                    } else {
+                        t.muted_foreground
+                    },
+                )
+                .group_hover("more-face", |s| s.text_color(t.foreground)),
+            );
 
         let menu = open.then(|| {
             let close = open_state.clone();
@@ -979,11 +1087,39 @@ impl RenderOnce for MoreMenu {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Layout helpers (section cards, setting rows)
+// Layout helpers (page heading, flat sections, setting rows)
 // ---------------------------------------------------------------------------------------------
 
-/// One shadcn Card: `card` fill, 1 px border, 12 px radius, `shadow-sm` in light.
-pub fn card(t: &Theme) -> Div {
+/// The page heading: a sentence (20 px semibold), optionally one supporting line under it
+/// (14 px, muted). It opens every page; the header strip above it carries no title.
+pub fn heading(t: &Theme, title: impl Into<SharedString>, sub: Option<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .font(tabular(t))
+                .text_size(px(HEADING))
+                .line_height(px(28.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.foreground)
+                .child(title.into()),
+        )
+        .when_some(sub, |d, sub| {
+            d.child(
+                div()
+                    .text_size(px(FONT))
+                    .line_height(px(20.))
+                    .text_color(t.muted_foreground)
+                    .child(sub),
+            )
+        })
+}
+
+/// The raised surface holding a group of rows: `card` fill, one hairline, 12 px radius, no
+/// shadow (depth comes from the tone).
+pub fn surface(t: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -991,45 +1127,30 @@ pub fn card(t: &Theme) -> Div {
         .border_1()
         .border_color(t.border)
         .bg(t.card)
-        .when(t.card_shadow, |d| d.shadow_sm())
 }
 
-/// Outer radius of a section card's shell.
-pub const SHELL_RADIUS: f32 = 16.0;
-/// Shell padding around the inner panel (left, right, bottom).
-pub const SHELL_PAD: f32 = 4.0;
-/// Width the shell takes around its inner panel (padding + 1 px border, both sides): subtract
-/// it from a section card's width to get the inner panel's.
-pub const SHELL_INSET: f32 = 2.0 * (SHELL_PAD + 1.0);
-/// Space between two consecutive section cards.
-pub const SECTION_GAP: f32 = 20.0;
-
-/// Section card: a tinted shell (`shell` fill, 1 px border, 16 px radius) holding a header
-/// (title 14 px medium, optional muted description, optional right-aligned `actions`) and,
-/// inset by 4 px, an inner panel (`card` fill, 1 px border, 12 px radius so the curves stay
-/// concentric, `shadow-sm` in light) holding `body`.
-pub fn section_card(
+/// A section's title on the page: 16 px semibold, an optional description (12 px muted)
+/// and optional right-aligned `actions` (a segmented control, a button).
+pub fn section_title(
     t: &Theme,
     title: impl Into<SharedString>,
     desc: Option<SharedString>,
     actions: Option<gpui::AnyElement>,
-    body: impl IntoElement,
 ) -> Div {
-    let header = div()
+    div()
         .flex()
         .flex_wrap()
-        .items_center()
-        .gap(px(12.))
-        .px(px(12. - SHELL_PAD))
-        .pt(px(10. - SHELL_PAD))
-        .pb(px(10.))
+        .items_end()
+        .gap_x(px(16.))
+        .gap_y(px(8.))
+        .pb(px(TITLE_GAP))
         .child(
             fill_rest(div().flex().flex_col().gap(px(2.)))
                 .child(
                     div()
-                        .text_size(px(FONT))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(TITLE))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.foreground)
                         .child(title.into()),
                 )
@@ -1037,37 +1158,33 @@ pub fn section_card(
                     d.child(
                         div()
                             .text_size(px(DESC))
-                            .line_height(px(18.))
+                            .line_height(px(16.))
                             .text_color(t.muted_foreground)
                             .child(desc),
                     )
                 }),
         )
-        .children(actions.map(|a| div().flex_none().flex().items_center().child(a)));
+        .children(actions.map(|a| div().flex_none().flex().items_center().child(a)))
+}
+
+/// A section: its title on the page ([`section_title`]) and, beneath, one flat [`surface`]
+/// holding `body`. No shell, no card in a card.
+pub fn section_card(
+    t: &Theme,
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    actions: Option<gpui::AnyElement>,
+    body: impl IntoElement,
+) -> Div {
     div()
         .flex()
         .flex_col()
-        .p(px(SHELL_PAD))
-        .rounded(px(SHELL_RADIUS))
-        .border_1()
-        .border_color(t.border)
-        .bg(t.shell)
-        .child(header)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(SHELL_RADIUS - SHELL_PAD))
-                .border_1()
-                .border_color(t.border)
-                .bg(t.card)
-                .when(t.card_shadow, |d| d.shadow_sm())
-                .child(body),
-        )
+        .child(section_title(t, title, desc, actions))
+        .child(surface(t).child(body))
 }
 
-/// A settings section: one [`section_card`] whose inner panel lists `items` as rows divided by
-/// 1 px hairlines. `first`: no space above (otherwise [`SECTION_GAP`]).
+/// A settings section: [`section_card`] whose surface lists `items` as rows divided by
+/// hairlines. `first`: no space above (otherwise [`SECTION_GAP`]).
 pub fn section(
     t: &Theme,
     title: impl Into<SharedString>,
@@ -1078,7 +1195,8 @@ pub fn section(
     section_card(t, title, desc, None, rows(t, items)).when(!first, |d| d.mt(px(SECTION_GAP)))
 }
 
-/// Rows stacked in one panel, divided by 1 px hairlines.
+/// Rows stacked in one surface, divided by 1 px hairlines (square rows: only the surface is
+/// rounded).
 pub fn rows(t: &Theme, items: Vec<gpui::AnyElement>) -> Div {
     div()
         .flex()
@@ -1090,19 +1208,15 @@ pub fn rows(t: &Theme, items: Vec<gpui::AnyElement>) -> Div {
         }))
 }
 
-/// A group of settings: every element is its own card, 8 px apart.
+/// A group of rows without a title: one [`surface`] of hairline-divided rows.
 pub fn group(t: &Theme, items: Vec<gpui::AnyElement>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .children(items.into_iter().map(|item| card(t).child(item)))
+    surface(t).child(rows(t, items))
 }
 
-/// One setting inside its card: label (14 px medium) and description (13 px, muted) on the
-/// left, the control right-aligned and vertically centred; min height 68 px; padding 16 / 14.
-/// The text column takes the remaining width and wraps; the control keeps its natural width
-/// (never shrunk, never pushed past the card's right edge).
+/// One setting row: label (14 px medium) and description (12 px, muted) on the left, the
+/// control right-aligned and vertically centred; 12 px vertical padding, min height 56 px. The text column takes the
+/// remaining width and wraps; the control keeps its natural width (never shrunk, never pushed
+/// past the surface's right edge).
 pub fn item(
     t: &Theme,
     label: impl Into<SharedString>,
@@ -1112,10 +1226,10 @@ pub fn item(
     div()
         .flex()
         .items_center()
-        .gap(px(24.))
-        .px(px(20.))
-        .py(px(14.))
-        .min_h(px(68.))
+        .gap(px(32.))
+        .px(px(ROW_PAD_X))
+        .py(px(12.))
+        .min_h(px(56.))
         .child(text_column(t, label.into(), desc))
         .child(
             div()
@@ -1134,9 +1248,9 @@ pub fn fill_rest(d: Div) -> Div {
     d.flex_grow().flex_shrink().flex_basis(px(0.)).min_w(px(0.))
 }
 
-/// Label + description column of a card (takes the free width, wraps its text).
+/// Label + description column of a row (takes the free width, wraps its text).
 fn text_column(t: &Theme, label: SharedString, desc: Option<SharedString>) -> Div {
-    fill_rest(div().flex().flex_col().gap(px(2.)))
+    fill_rest(div().flex().flex_col().gap(px(4.)))
         .child(
             div()
                 .text_size(px(FONT))
@@ -1149,7 +1263,7 @@ fn text_column(t: &Theme, label: SharedString, desc: Option<SharedString>) -> Di
             d.child(
                 div()
                     .text_size(px(DESC))
-                    .line_height(px(18.))
+                    .line_height(px(16.))
                     .text_color(t.muted_foreground)
                     .child(desc),
             )
@@ -1167,13 +1281,12 @@ pub fn item_disabled(
     item(t, label, desc, control).when(disabled, |d| d.opacity(0.5))
 }
 
-/// Caption under a group (13 px, muted).
+/// Caption under a surface (12 px, muted).
 pub fn caption(t: &Theme, text: impl Into<SharedString>) -> Div {
     div()
-        .px(px(1.))
         .pt(px(10.))
         .text_size(px(DESC))
-        .line_height(px(18.))
+        .line_height(px(16.))
         .text_color(t.muted_foreground)
         .child(text.into())
 }
@@ -1182,12 +1295,12 @@ pub fn caption(t: &Theme, text: impl Into<SharedString>) -> Div {
 pub fn note(color: Hsla, text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(CAPTION))
+        .line_height(px(16.))
         .text_color(color)
         .child(text.into())
 }
 
-/// shadcn Alert (destructive) under the page title: card fill, border, destructive icon and
-/// text.
+/// An error under the page heading: a raised surface with the destructive icon and text.
 pub fn error_strip(t: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -1196,33 +1309,14 @@ pub fn error_strip(t: &Theme, text: impl Into<SharedString>) -> Div {
         .min_h(px(48.))
         .px(px(16.))
         .py(px(12.))
-        .rounded(px(RADIUS))
+        .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(t.border)
         .bg(t.card)
         .text_color(t.destructive)
         .text_size(px(FONT))
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(t.fonts.icons)
-                .text_size(px(16.))
-                .child(glyph::ERROR),
-        )
+        .child(icon(glyph::ERROR, ICON, t.destructive))
         .child(div().flex_1().child(text.into()))
-}
-
-/// Navigation pane glyph: 16 px monochrome Segoe Fluent Icons glyph.
-pub fn nav_icon(t: &Theme, glyph: &'static str) -> Div {
-    div()
-        .w(px(16.))
-        .flex_shrink_0()
-        .flex()
-        .justify_center()
-        .font_family(t.fonts.icons)
-        .text_size(px(16.))
-        .text_color(t.foreground)
-        .child(glyph)
 }
 
 #[cfg(test)]
@@ -1230,27 +1324,60 @@ mod style_tests {
     use super::*;
 
     #[test]
-    fn switch_follows_shadcn() {
-        let l = Theme::light();
-        assert_eq!(switch_colors(&l, true), (l.primary, l.background));
-        assert_eq!(switch_colors(&l, false), (l.input, l.background));
-        let d = Theme::dark();
-        assert_eq!(switch_colors(&d, true), (d.primary, d.background));
-        assert_eq!(switch_colors(&d, false), (d.input, d.foreground));
+    fn switch_is_blue_when_on() {
+        for t in [Theme::light(), Theme::dark()] {
+            let (on, thumb) = switch_colors(&t, true);
+            assert_eq!(on, t.primary);
+            let (off, thumb_off) = switch_colors(&t, false);
+            assert_ne!(off, t.primary);
+            assert_eq!(off.a, 1.0, "the off track is opaque");
+            assert_eq!(thumb, thumb_off, "the thumb's side says on / off");
+            // The thumb stands out from the blue track.
+            assert!(contrast(thumb, on) >= 3.0, "{:.2}", contrast(thumb, on));
+        }
     }
 
     #[test]
     fn button_variants() {
         let t = Theme::light();
-        let (fill, _, fg, border) = button_colors(&t, BtnKind::Primary);
-        assert_eq!((fill, fg, border), (t.primary, t.primary_foreground, None));
-        let (fill, hover, _, border) = button_colors(&t, BtnKind::Outline);
+        let c = button_colors(&t, BtnKind::Primary);
         assert_eq!(
-            (fill, hover, border),
+            (c.fill, c.text, c.border),
+            (t.primary, t.primary_foreground, None)
+        );
+        assert_ne!(c.hover, c.fill);
+        assert_ne!(c.pressed, c.hover);
+        let c = button_colors(&t, BtnKind::Outline);
+        assert_eq!(
+            (c.fill, c.hover, c.border),
             (t.control, t.control_hover, Some(t.input))
         );
-        let (fill, hover, _, _) = button_colors(&t, BtnKind::Ghost);
-        assert_eq!((fill.a, hover), (0.0, t.accent));
+        let c = button_colors(&t, BtnKind::Ghost);
+        assert_eq!((c.fill.a, c.hover, c.border), (0.0, t.accent, None));
+        // Destructive among others is an outline; only the dialog's confirm is filled.
+        let c = button_colors(&t, BtnKind::Destructive);
+        assert_eq!((c.fill, c.text), (t.control, t.destructive));
+        for t in [Theme::light(), Theme::dark()] {
+            let c = button_colors(&t, BtnKind::DestructiveSolid);
+            assert_eq!(c.fill, t.destructive_fill);
+            assert!(contrast(c.text, c.fill) >= 4.5);
+        }
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let lum = |h: Hsla| {
+            let r: gpui::Rgba = h.into();
+            let lin = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r.r) + 0.7152 * lin(r.g) + 0.0722 * lin(r.b)
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 }
 
@@ -1277,10 +1404,10 @@ mod combo_tests {
     }
 }
 
-/// Provider logo size (SettingsCard header icon).
+/// Provider mark size in a row (whole pixels on the 24-unit grid of the marks).
 pub const LOGO: f32 = 24.0;
 
-/// Provider fallback letters in the 24 px logo box (no disc, like a SettingsCard icon).
+/// Provider fallback letters in the logo box (no disc).
 pub fn avatar(t: &Theme, letters: &'static str, dim: bool) -> Div {
     div()
         .size(px(LOGO))
@@ -1289,7 +1416,7 @@ pub fn avatar(t: &Theme, letters: &'static str, dim: bool) -> Div {
         .items_center()
         .justify_center()
         .text_color(t.foreground)
-        .text_size(px(if letters.len() > 2 { 9. } else { 13. }))
+        .text_size(px(if letters.len() > 2 { CAPTION } else { DESC }))
         .font_weight(FontWeight::SEMIBOLD)
         .when(dim, |d| d.opacity(0.5))
         .child(letters)
@@ -1334,7 +1461,19 @@ pub fn mark_for(kind: &codenotch_core::ProviderKind, cx: &mut App) -> Option<Sha
     found
 }
 
-/// The provider's 24 px SVG mark when available ([`avatar`] letters otherwise).
+/// Claude's own orange, as T3 Code draws its mark; every other mark is in the text colour.
+pub const CLAUDE_ORANGE: u32 = 0xD97757;
+
+/// Colour of a provider mark at `path`.
+pub fn mark_color(t: &Theme, path: &str) -> Hsla {
+    if path.ends_with("/claude.svg") {
+        gpui::rgb(CLAUDE_ORANGE).into()
+    } else {
+        t.foreground
+    }
+}
+
+/// The provider's SVG mark when available ([`avatar`] letters otherwise).
 pub fn mark_avatar(t: &Theme, letters: &'static str, mark: Option<SharedString>, dim: bool) -> Div {
     match mark {
         Some(path) => div()
@@ -1346,9 +1485,9 @@ pub fn mark_avatar(t: &Theme, letters: &'static str, mark: Option<SharedString>,
             .when(dim, |d| d.opacity(0.5))
             .child(
                 gpui::svg()
-                    .path(path)
                     .size(px(LOGO))
-                    .text_color(t.foreground),
+                    .text_color(mark_color(t, &path))
+                    .path(path),
             ),
         None => avatar(t, letters, dim),
     }
