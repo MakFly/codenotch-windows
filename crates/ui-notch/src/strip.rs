@@ -153,6 +153,9 @@ pub(crate) struct StripView {
     card: Option<(WindowHandle<CardView>, Entity<CardView>)>,
     card_opening: bool,
     wake: Option<(f64, Task<()>)>,
+    /// Polls the mouse buttons while the card is open: a press outside the strip and the card
+    /// closes it at once instead of after the grace (as the notch's card does).
+    outside_watch: Option<Task<()>>,
     _ticker: Task<()>,
 }
 
@@ -229,6 +232,7 @@ impl StripView {
             card: None,
             card_opening: false,
             wake: None,
+            outside_watch: None,
             _ticker: ticker,
         };
         view.derive(cx);
@@ -579,6 +583,62 @@ impl StripView {
         }
     }
 
+    /// Run the outside-press watch exactly while a card is asked for (see
+    /// `NotchView::watch_outside` for the polling and why it never takes the click).
+    fn sync_outside_watch(&mut self, cx: &mut Context<Self>) {
+        if self.hover.is_none() {
+            self.outside_watch = None;
+            return;
+        }
+        let Some(hwnd) = self.hwnd else { return };
+        if self.outside_watch.is_some() {
+            return;
+        }
+        let mut prev = win32::mouse_buttons().down;
+        self.outside_watch = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(crate::fold::OUTSIDE_POLL_MS))
+                .await;
+            let now = win32::mouse_buttons();
+            let edge = crate::fold::press_edge(prev, now);
+            prev = now.down;
+            if !edge {
+                continue;
+            }
+            let in_strip = win32::cursor_in_window(hwnd);
+            let at = win32::cursor_pos();
+            if this
+                .update(cx, |v, cx| v.on_outside_press(in_strip, at, cx))
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+
+    /// A new press seen by the watch: close the card when it landed outside the strip and the
+    /// card (`at`: screen position).
+    fn on_outside_press(
+        &mut self,
+        in_strip: Option<bool>,
+        at: Option<(i32, i32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let in_card = at.is_some_and(|(x, y)| {
+            self.card
+                .as_ref()
+                .is_some_and(|(_, card)| card.read(cx).contains(x, y))
+        });
+        if self.hover.is_none() || !crate::fold::closes_strip_card(in_strip, in_card) {
+            return;
+        }
+        log::debug!("taskbar strip: press outside, card closed");
+        self.hover = None;
+        self.left_at = None;
+        self.push_card(cx);
+        cx.notify();
+    }
+
     /// What the card window should show now (`None` = hidden).
     fn card_state(&self) -> Option<CardState> {
         let i = self.hover?;
@@ -610,6 +670,7 @@ impl StripView {
     }
 
     fn push_card(&mut self, cx: &mut Context<Self>) {
+        self.sync_outside_watch(cx);
         let state = self.card_state();
         if let Some((_, card)) = &self.card {
             card.update(cx, |c, cx| c.set(state, cx));
@@ -739,7 +800,7 @@ impl Render for StripView {
             .id("strip")
             .relative()
             .size_full()
-            .font_family("Segoe UI")
+            .font_family(codenotch_ui_kit::theme::fonts().text)
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
@@ -1004,7 +1065,10 @@ impl Render for CardView {
             self.hwnd = kwin::hwnd(window);
             self.pending.styles = true;
         }
-        let mut root = div().relative().size_full().font_family("Segoe UI");
+        let mut root = div()
+            .relative()
+            .size_full()
+            .font_family(codenotch_ui_kit::theme::fonts().text);
         let state = self.state.clone();
         let visible = state.is_some();
         if let Some(st) = state {
@@ -1085,7 +1149,7 @@ impl Render for CardView {
             .relative()
             .child(probe);
             // The notch card's material.
-            let card_c = st.theme.pill;
+            let card_c = st.theme.notch_card;
             root = root.child(
                 div()
                     .absolute()

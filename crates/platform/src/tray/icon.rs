@@ -55,11 +55,13 @@ pub fn snap_size(px: i32) -> u32 {
 
 type Rgba = [u8; 4];
 
-const TRACK: Rgba = [0x2A, 0x25, 0x24, 0xFF];
-const GREEN: Rgba = [0x74, 0xD4, 0xAE, 0xFF];
-const YELLOW: Rgba = [0xFF, 0xCE, 0x76, 0xFF];
-const RED: Rgba = [0xFF, 0x78, 0x67, 0xFF];
-const GREY: Rgba = [0xC7, 0xC7, 0xCC, 0xFF];
+// The notch's dark grade fills (emerald / amber / red 500), on a track light enough to show the
+// empty part over the near-black tile, so the tray bar reads like the rings and the meters.
+const TRACK: Rgba = [0x4A, 0x4A, 0x4A, 0xFF];
+const GREEN: Rgba = [0x00, 0xBC, 0x7D, 0xFF];
+const YELLOW: Rgba = [0xFE, 0x9A, 0x00, 0xFF];
+const RED: Rgba = [0xFB, 0x2C, 0x36, 0xFF];
+const GREY: Rgba = [0xA1, 0xA1, 0xA1, 0xFF];
 
 /// Grade colour against the dark track.
 pub fn grade_rgba(g: Grade) -> Rgba {

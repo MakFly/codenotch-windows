@@ -455,6 +455,7 @@ pub fn build<Tz: TimeZone>(
             if b.hour < start || b.hour > now {
                 continue;
             }
+            let tokens = b.counted_tokens();
             let rates = *rate_cache
                 .entry(b.model.clone())
                 .or_insert_with(|| prices.rates(&b.model));
@@ -462,8 +463,8 @@ pub fn build<Tz: TimeZone>(
             if !file_clis.contains(&provider) {
                 file_clis.push(provider.clone());
             }
-            total.add_tokens(&b.tokens, rates);
-            add_cli(&mut per_cli, &provider, &b.tokens, rates);
+            total.add_tokens(&tokens, rates);
+            add_cli(&mut per_cli, &provider, &tokens, rates);
 
             let m = models
                 .entry((b.cli.clone(), b.model.clone()))
@@ -473,7 +474,7 @@ pub fn build<Tz: TimeZone>(
                     priced: rates.is_some(),
                     usage: Usage::default(),
                 });
-            m.usage.add_tokens(&b.tokens, rates);
+            m.usage.add_tokens(&tokens, rates);
 
             let p = projects
                 .entry(b.project.clone())
@@ -481,19 +482,19 @@ pub fn build<Tz: TimeZone>(
                     project: b.project.clone(),
                     ..Default::default()
                 });
-            p.usage.add_tokens(&b.tokens, rates);
-            add_cli(&mut p.per_cli, &provider, &b.tokens, rates);
+            p.usage.add_tokens(&tokens, rates);
+            add_cli(&mut p.per_cli, &provider, &tokens, rates);
 
             let date = local_date(tz, b.hour).format("%Y-%m-%d").to_string();
             if let Some(&i) = day_index.get(&date) {
-                per_day[i].usage.add_tokens(&b.tokens, rates);
-                add_cli(&mut per_day[i].per_cli, &provider, &b.tokens, rates);
+                per_day[i].usage.add_tokens(&tokens, rates);
+                add_cli(&mut per_day[i].per_cli, &provider, &tokens, rates);
             }
             if b.hour >= hours_from {
                 let i = ((b.hour - hours_from) / 3600) as usize;
                 if let Some(h) = per_hour.get_mut(i) {
-                    h.usage.add_tokens(&b.tokens, rates);
-                    add_cli(&mut h.per_cli, &provider, &b.tokens, rates);
+                    h.usage.add_tokens(&tokens, rates);
+                    add_cli(&mut h.per_cli, &provider, &tokens, rates);
                 }
             }
         }
@@ -632,7 +633,7 @@ pub fn hourly_usage(cache: &Cache, now: i64) -> Vec<HourlyUsage> {
     let mut rows: BTreeMap<(i64, &str, &str, String), Tokens> = BTreeMap::new();
     for entry in cache.files.values() {
         for b in &entry.buckets {
-            if b.hour < from || b.hour > now || b.tokens.is_empty() {
+            if b.hour < from || b.hour > now || b.counted_tokens().is_empty() {
                 continue;
             }
             let model = normalised
@@ -641,7 +642,7 @@ pub fn hourly_usage(cache: &Cache, now: i64) -> Vec<HourlyUsage> {
                 .clone();
             rows.entry((b.hour, b.source.as_str(), b.cli.as_str(), model))
                 .or_default()
-                .add(&b.tokens);
+                .add(&b.counted_tokens());
         }
     }
     rows.into_iter()
@@ -701,6 +702,7 @@ fn build_detail<Tz: TimeZone>(
             if b.hour < facts_start || b.hour > now {
                 continue;
             }
+            let tokens = b.counted_tokens();
             let rates = *rate_cache
                 .entry(b.model.clone())
                 .or_insert_with(|| prices.rates(&b.model));
@@ -714,7 +716,7 @@ fn build_detail<Tz: TimeZone>(
             let f = facts
                 .entry((date.clone(), b.cli.clone(), b.model.clone()))
                 .or_default();
-            f.0.add_tokens(&b.tokens, rates);
+            f.0.add_tokens(&tokens, rates);
             let pair = (date.clone(), b.model.clone());
             if active.entry(b.cli.as_str()).or_default().insert(pair) {
                 f.1 += 1;
@@ -723,7 +725,7 @@ fn build_detail<Tz: TimeZone>(
                 hours
                     .entry((b.cli.clone(), b.model.clone(), weekday, hour))
                     .or_default()
-                    .add_tokens(&b.tokens, rates);
+                    .add_tokens(&tokens, rates);
             }
         }
         for (cli, pairs) in active {
@@ -915,6 +917,60 @@ mod tests {
         assert_eq!(r.summary.per_provider[0].sessions, 1);
     }
 
+    /// The cache file holds token counts only: a cache written while a model had no price is
+    /// priced with today's table on the next build, and Codex cache writes (kept inside the
+    /// bucket's `input`) are counted and charged once.
+    #[test]
+    fn cached_token_counts_are_priced_with_the_current_table() {
+        let tz = FixedOffset::east_opt(0).expect("tz");
+        let now = ts("2026-11-12T10:30:00Z");
+        let mut e = FileEntry::default();
+        // As parsed from a rollout: input_tokens 1.3M, cached 0.5M, written 0.3M.
+        e.buckets.push(bucket(
+            "2026-11-12T09:00:00Z",
+            "codex",
+            "gpt-6-sol",
+            "C:\\b",
+            Tokens {
+                input: 800_000,
+                output: 100_000,
+                cache_write: 300_000,
+                cache_read: 500_000,
+                cache_write_1h: 0,
+            },
+        ));
+        let mut cache = Cache::empty();
+        cache.files.insert("e".into(), e);
+        // Round-trip through the on-disk format first.
+        let cache: Cache =
+            serde_json::from_str(&serde_json::to_string(&cache).expect("json")).expect("parse");
+        let r = build(
+            &cache,
+            &PriceTable::builtin(),
+            &config(7),
+            &HashMap::new(),
+            now,
+            &tz,
+        );
+        // 0.5M input × 2 + 0.1M output × 10 + 0.5M read × 0.2 + 0.3M written × 2.5.
+        let want = 0.5 * 2.0 + 0.1 * 10.0 + 0.5 * 0.2 + 0.3 * 2.5;
+        assert!(
+            (r.total.cost_usd - want).abs() < 1e-9,
+            "{}",
+            r.total.cost_usd
+        );
+        assert_eq!(r.total.unpriced_tokens, 0);
+        assert_eq!(r.total.tokens.input, 500_000);
+        assert_eq!(r.total.tokens.total(), 1_400_000);
+        let d = &r.summary.detail;
+        let all = d.period_totals(&codenotch_core::analytics::UsageFilter::all());
+        assert_eq!(all.tokens, r.total.tokens);
+        assert!((all.cost_usd - want).abs() < 1e-9);
+        assert!(hourly_usage(&cache, now)
+            .iter()
+            .all(|h| h.tokens.input == 500_000));
+    }
+
     #[test]
     fn unpriced_models_are_counted_not_zero_priced() {
         let tz = FixedOffset::east_opt(0).expect("tz");
@@ -931,14 +987,14 @@ mod tests {
         b.buckets.push(bucket(
             "2026-11-12T09:00:00Z",
             "codex",
-            "gpt-6-luna",
+            "gpt-7-nova",
             "C:\\b",
             tok(500, 20),
         ));
         b.buckets.push(bucket(
             "2026-11-12T10:00:00Z",
             "codex",
-            "gpt-6-luna",
+            "gpt-7-nova",
             "C:\\b",
             tok(500, 0),
         ));
@@ -956,7 +1012,7 @@ mod tests {
         assert!((r.total.cost_usd - 2.0).abs() < 1e-9);
         assert_eq!(r.total.unpriced_tokens, 1020);
         assert_eq!(r.total.complete_cost_usd(), None);
-        assert_eq!(r.unpriced_models, ["gpt-6-luna"]);
+        assert_eq!(r.unpriced_models, ["gpt-7-nova"]);
         assert_eq!(r.per_model[0].model, "claude-sonnet-5-5");
         assert!(!r.per_model[1].priced);
         assert_eq!(
@@ -979,7 +1035,7 @@ mod tests {
         assert!((r.total_cost_eur() - 1.0).abs() < 1e-9);
         // With a pricing.json entry it becomes priced.
         let t = PriceTable::parse(
-            r#"{"models":{"gpt-6-luna":{"input":1,"output":10,"cacheRead":0.1,"cacheWrite":1}}}"#,
+            r#"{"models":{"gpt-7-nova":{"input":1,"output":10,"cacheRead":0.1,"cacheWrite":1}}}"#,
         );
         let r = build(&cache, &t, &config(7), &HashMap::new(), now, &tz);
         assert!(r.total.fully_priced());
@@ -1174,7 +1230,7 @@ mod tests {
             ("claude", "claude-opus-5-5"),
             ("claude", "claude-haiku-4-5"),
             ("codex", "gpt-5-codex"),
-            ("codex", "gpt-6-luna"),
+            ("codex", "gpt-7-nova"),
         ];
         let mut cache = Cache::empty();
         // 400 days of hourly-ish activity across several files and models.
@@ -1338,7 +1394,7 @@ mod tests {
             bucket(
                 "2026-11-10T23:00:00Z",
                 "codex",
-                "gpt-6-luna",
+                "gpt-7-nova",
                 "C:\\cli",
                 tok(3, 4),
             ),

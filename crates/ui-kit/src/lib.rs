@@ -6,10 +6,11 @@
 //! | module | what |
 //! |---|---|
 //! | [`model`] | [`UiModel`] entity (snapshot + command sender) and the event pump |
+//! | [`assets`] | bundled Inter font and Lucide icons |
 //! | [`theme`] | [`Theme`] tokens, grade colours, colour ramp |
 //! | [`metrics`] | geometry constants (pill, ring, card) |
 //! | [`chart`] | [`AreaChart`]: stacked area chart with hover cursor and tooltip (statistics page) |
-//! | [`tooltip`] | instant shadcn chart tooltip card, [`HoverGrid`] (heat grids), [`HoverTip`], [`SideTip`] (sidebar rail labels) |
+//! | [`tooltip`] | instant chart tooltip card, [`HoverGrid`] (heat grids), [`HoverTip`], [`SideTip`] (sidebar rail labels) |
 //! | [`ring`] | [`ring()`] element and the arc painter ([`paint_arc`], [`arc_polygon`]) |
 //! | [`controls`] | settings controls: re-exports of `gpui-component` 0.5.0 + small helpers |
 //! | [`toast`] | react-hot-toast style [`toast::Toaster`] overlay (queue logic unit tested) |
@@ -17,6 +18,7 @@
 //!
 //! Call [`init`] once inside `Application::run` before opening any window.
 
+pub mod assets;
 pub mod chart;
 pub mod controls;
 pub mod metrics;

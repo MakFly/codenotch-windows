@@ -156,6 +156,10 @@ impl Default for Assets {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        // The UI icons bundled by the kit (Lucide), shared by every window.
+        if let Some(icon) = codenotch_ui_kit::assets::load_icon(path) {
+            return Ok(Some(Cow::Borrowed(icon)));
+        }
         if let Some(file) = path.strip_prefix(PREFIX) {
             let name = file.strip_suffix(".svg").unwrap_or(file);
             if name.contains(['/', '\\', ':']) || name.contains("..") {

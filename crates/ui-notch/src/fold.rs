@@ -34,6 +34,9 @@ pub struct FoldInputs {
     pub hold: bool,
     /// The grip dots were out when the pointer left.
     pub grip_was_out: bool,
+    /// A press outside dismissed the open notch (see [`outside_press`]): fold now, whatever
+    /// gpui's hover flag says, until the pointer comes back ([`reopens_after_dismissal`]).
+    pub dismissed: bool,
 }
 
 /// Desired state.
@@ -47,7 +50,15 @@ pub enum Want {
 }
 
 pub fn want(i: FoldInputs) -> Want {
-    if i.hovered || i.hold {
+    if i.hold {
+        return Want::Open;
+    }
+    // A dismissal beats the hover: the press may have landed inside the window's region, or
+    // gpui's hover flag may be stale (a lost `WM_MOUSELEAVE`).
+    if i.dismissed && folds_when_left(i.show_mode, i.fullscreen_fold) {
+        return Want::Fold { delay_ms: 0.0 };
+    }
+    if i.hovered {
         return Want::Open;
     }
     if i.fullscreen_fold {
@@ -78,6 +89,95 @@ pub const HOVER_RECHECK_MS: u64 = 250;
 /// overrides it. A drag and the `--preview-card` demo always count as hovered.
 pub fn effective_hover(os: bool, pointer_in: Option<bool>, drag: bool, preview: bool) -> bool {
     drag || preview || (os && pointer_in.unwrap_or(true))
+}
+
+/// The notch folds once the pointer is away (hover and hidden modes, or a full-screen app with
+/// `foldForFullScreen`); in "always" mode the bar stays.
+pub fn folds_when_left(show_mode: ShowMode, fullscreen_fold: bool) -> bool {
+    fullscreen_fold || show_mode != ShowMode::Always
+}
+
+// ---------------------------------------------------------------------------------------------
+// Press outside
+// ---------------------------------------------------------------------------------------------
+
+/// Poll period of the outside-press watch.
+pub const OUTSIDE_POLL_MS: u64 = 30;
+
+/// The mouse buttons the outside-press watch looks at — left, right, middle, in that order —
+/// as one poll of `GetAsyncKeyState` reads them. Physical buttons: swapped buttons do not
+/// matter since any of them counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buttons {
+    /// Held now (the high bit).
+    pub down: [bool; 3],
+    /// Went down since the previous read (the low bit): a click shorter than one poll.
+    pub pressed: [bool; 3],
+}
+
+/// A new press between two polls: a button up at the previous poll and down now, or one that
+/// went down (and maybe up again) in between. A button already held at the previous poll does
+/// not count by itself, so the first poll's reading (taken when the watch starts, which also
+/// clears stale low bits) makes a press already in progress harmless.
+pub fn press_edge(prev_down: [bool; 3], now: Buttons) -> bool {
+    (0..3).any(|i| (now.down[i] && !prev_down[i]) || now.pressed[i])
+}
+
+/// What decides whether a press outside the notch closes something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsideInputs {
+    pub show_mode: ShowMode,
+    /// See [`FoldInputs::fullscreen_fold`].
+    pub fullscreen_fold: bool,
+    /// The notch is shown and its fold target is open.
+    pub unfolded: bool,
+    /// A usage card is open.
+    pub card_open: bool,
+    /// The notch's context menu is open (its own outside click closes it, nothing more).
+    pub menu_open: bool,
+    /// The notch is being dragged.
+    pub drag: bool,
+    /// `--preview-card` (the card stays open on purpose).
+    pub preview: bool,
+}
+
+/// What a mouse press outside the notch's visible shape does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsidePress {
+    /// Nothing to close (or a press must not count now): no watch runs.
+    Ignore,
+    /// "Always" mode: the bar stays, the card closes.
+    CloseCard,
+    /// Hover and hidden modes: fold at once (the animation still plays), the card closes.
+    FoldAndClose,
+}
+
+/// The effect of a press outside; also whether the watch runs at all (not for
+/// [`OutsidePress::Ignore`]), so it only lives while the notch is open and foldable or a card
+/// is open.
+pub fn outside_press(i: OutsideInputs) -> OutsidePress {
+    if i.preview || i.menu_open || i.drag {
+        OutsidePress::Ignore
+    } else if i.unfolded && folds_when_left(i.show_mode, i.fullscreen_fold) {
+        OutsidePress::FoldAndClose
+    } else if i.card_open {
+        OutsidePress::CloseCard
+    } else {
+        OutsidePress::Ignore
+    }
+}
+
+/// A dismissed notch opens again once the pointer is over its folded rest pill (`in_wake`:
+/// inside the wake zone): it has really come back. Not before the fold has started, nor from a
+/// pointer still on the open notch's empty corners (where a dismissing press may have landed).
+pub fn reopens_after_dismissal(folded: bool, in_wake: bool) -> bool {
+    folded && in_wake
+}
+
+/// The taskbar strip's card closes on a press outside both the strip (`in_strip`, `None` =
+/// unknown: keep it) and the card window.
+pub fn closes_strip_card(in_strip: Option<bool>, in_card: bool) -> bool {
+    in_strip == Some(false) && !in_card
 }
 
 /// Should the notch be folded at `now`, given the wish and when the pointer left?
@@ -235,7 +335,172 @@ mod tests {
             hovered: false,
             hold: false,
             grip_was_out: false,
+            dismissed: false,
         }
+    }
+
+    const UP: [bool; 3] = [false; 3];
+    const LEFT: [bool; 3] = [true, false, false];
+    const RIGHT: [bool; 3] = [false, true, false];
+    const MIDDLE: [bool; 3] = [false, false, true];
+
+    fn held(down: [bool; 3]) -> Buttons {
+        Buttons { down, pressed: UP }
+    }
+
+    #[test]
+    fn a_press_is_an_up_to_down_edge_or_a_short_click_between_polls() {
+        // Up → down, for any of the three buttons.
+        for b in [LEFT, RIGHT, MIDDLE] {
+            assert!(press_edge(UP, held(b)));
+        }
+        // Held since the previous poll (or since the watch started): not a new press.
+        assert!(!press_edge(LEFT, held(LEFT)));
+        assert!(!press_edge(UP, held(UP)));
+        // A release is not a press.
+        assert!(!press_edge(LEFT, held(UP)));
+        // Down and up again within one poll: only the low bit tells.
+        let quick = Buttons {
+            down: UP,
+            pressed: RIGHT,
+        };
+        assert!(press_edge(UP, quick));
+        // Released and pressed again within one poll: still held, the low bit says it is new.
+        let again = Buttons {
+            down: LEFT,
+            pressed: LEFT,
+        };
+        assert!(press_edge(LEFT, again));
+        // Left held (a drag elsewhere), then the middle button goes down.
+        assert!(press_edge(LEFT, held([true, false, true])));
+    }
+
+    fn outside(mode: ShowMode) -> OutsideInputs {
+        OutsideInputs {
+            show_mode: mode,
+            fullscreen_fold: false,
+            unfolded: true,
+            card_open: false,
+            menu_open: false,
+            drag: false,
+            preview: false,
+        }
+    }
+
+    #[test]
+    fn a_press_outside_folds_in_hover_and_hidden_modes_and_closes_the_card_in_always() {
+        for mode in [ShowMode::Hover, ShowMode::Hidden] {
+            assert_eq!(outside_press(outside(mode)), OutsidePress::FoldAndClose);
+            let card = OutsideInputs {
+                card_open: true,
+                ..outside(mode)
+            };
+            assert_eq!(outside_press(card), OutsidePress::FoldAndClose);
+            // Folded (or folding) with nothing open: no watch.
+            let folded = OutsideInputs {
+                unfolded: false,
+                ..outside(mode)
+            };
+            assert_eq!(outside_press(folded), OutsidePress::Ignore);
+        }
+        // Always: only an open card gives the watch something to do.
+        assert_eq!(
+            outside_press(outside(ShowMode::Always)),
+            OutsidePress::Ignore
+        );
+        let card = OutsideInputs {
+            card_open: true,
+            ..outside(ShowMode::Always)
+        };
+        assert_eq!(outside_press(card), OutsidePress::CloseCard);
+        // ...unless a full-screen app folds it anyway.
+        let fs = OutsideInputs {
+            fullscreen_fold: true,
+            ..outside(ShowMode::Always)
+        };
+        assert_eq!(outside_press(fs), OutsidePress::FoldAndClose);
+        // A drag, the context menu and the card preview never count.
+        for blocked in [
+            OutsideInputs { drag: true, ..card },
+            OutsideInputs {
+                menu_open: true,
+                ..card
+            },
+            OutsideInputs {
+                preview: true,
+                ..card
+            },
+            OutsideInputs {
+                menu_open: true,
+                ..outside(ShowMode::Hover)
+            },
+        ] {
+            assert_eq!(outside_press(blocked), OutsidePress::Ignore);
+        }
+    }
+
+    #[test]
+    fn a_dismissal_folds_at_once_and_holds_until_the_pointer_comes_back() {
+        let hover = inputs(ShowMode::Hover);
+        let dismissed = FoldInputs {
+            dismissed: true,
+            // gpui's flag stale after a lost leave, or the press inside the region.
+            hovered: true,
+            ..hover
+        };
+        let w = want(dismissed);
+        assert_eq!(w, Want::Fold { delay_ms: 0.0 });
+        assert!(
+            folded_target(w, None, 0.0),
+            "no delay, even with no leave time"
+        );
+        // It does not reopen by itself: only the pointer over the rest pill clears it.
+        assert!(
+            !reopens_after_dismissal(false, true),
+            "not before the fold starts"
+        );
+        assert!(!reopens_after_dismissal(true, false));
+        assert!(reopens_after_dismissal(true, true));
+        // Once cleared, hovering opens it as usual.
+        assert_eq!(
+            want(FoldInputs {
+                dismissed: false,
+                ..dismissed
+            }),
+            Want::Open
+        );
+        // A drag or the menu still hold it open.
+        assert_eq!(
+            want(FoldInputs {
+                hold: true,
+                ..dismissed
+            }),
+            Want::Open
+        );
+        // Hidden mode folds the same way; always mode ignores a dismissal (only the card
+        // closes there).
+        assert_eq!(
+            want(FoldInputs {
+                show_mode: ShowMode::Hidden,
+                ..dismissed
+            }),
+            Want::Fold { delay_ms: 0.0 }
+        );
+        assert_eq!(
+            want(FoldInputs {
+                show_mode: ShowMode::Always,
+                ..dismissed
+            }),
+            Want::Open
+        );
+    }
+
+    #[test]
+    fn the_strip_card_closes_on_a_press_outside_strip_and_card() {
+        assert!(closes_strip_card(Some(false), false));
+        assert!(!closes_strip_card(Some(false), true));
+        assert!(!closes_strip_card(Some(true), false));
+        assert!(!closes_strip_card(None, false));
     }
 
     #[test]

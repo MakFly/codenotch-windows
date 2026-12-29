@@ -11,7 +11,10 @@ publish.workspace = true
 codenotch-core.workspace = true
 
 # Crate-local dependencies go below this line.
-windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { workspace = true, features = [
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_NetworkManagement_IpHelper",
+] }
 
 [lib]
 name = "codenotch_hook"

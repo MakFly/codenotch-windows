@@ -241,6 +241,13 @@ pub(crate) struct NotchView {
     /// Polls the pointer while hovered, so a lost `WM_MOUSELEAVE` still folds (see
     /// `fold::effective_hover`).
     hover_watch: Option<Task<()>>,
+    /// A mouse press outside folded the open notch (hover / hidden modes): it stays folded,
+    /// whatever gpui's hover flag says, until the pointer is back over the rest pill
+    /// (`fold::reopens_after_dismissal`).
+    dismissed: bool,
+    /// Polls the mouse buttons while a press outside has something to close
+    /// (`fold::outside_press`): no global hook, the click still reaches the app behind.
+    outside_watch: Option<Task<()>>,
     /// Last fold wish logged (debug).
     logged_want: Option<(fold::Want, bool)>,
     _ticker: Task<()>,
@@ -337,6 +344,8 @@ impl NotchView {
             sampling: None,
             wake: None,
             hover_watch: None,
+            dismissed: false,
+            outside_watch: None,
             logged_want: None,
             _ticker: ticker,
         };
@@ -557,6 +566,18 @@ impl NotchView {
         let p = (f32::from(e.position.x), f32::from(e.position.y));
         let now = self.now_ms();
         let mut changed = false;
+        // Folded after a press outside: open again only once the pointer is back on the rest
+        // pill (a move event is real pointer input, unlike gpui's possibly stale hover flag).
+        if self.dismissed
+            && fold::reopens_after_dismissal(
+                self.fold.folded(),
+                self.layout.wake_rect().contains(p),
+            )
+        {
+            log::debug!("notch: pointer back after a dismissal");
+            self.dismissed = false;
+            changed = true;
+        }
         if !self.hovered {
             self.hovered = true;
             self.left_at = None;
@@ -581,7 +602,13 @@ impl NotchView {
         }
         let p = (f32::from(e.position.x), f32::from(e.position.y));
         let target = self.hit(p);
-        if matches!(target, Target::Card | Target::Other) {
+        if target == Target::Other {
+            // Inside the window's region (one rect around pill, card and their padding) but on
+            // nothing drawn: a press outside the visible notch, like one the watch sees.
+            self.on_outside_press(cx);
+            return;
+        }
+        if target == Target::Card {
             return;
         }
         let alt = e.modifiers.alt || win32::alt_down();
@@ -810,6 +837,60 @@ impl NotchView {
         }))
     }
 
+    /// What a press outside would close now.
+    fn outside_inputs(&self) -> fold::OutsideInputs {
+        let s = &self.d.settings;
+        let visible = !self.d.hidden && !self.d.cells.is_empty();
+        fold::OutsideInputs {
+            show_mode: s.show_mode(),
+            fullscreen_fold: self.d.fullscreen && s.fold_for_full_screen,
+            unfolded: visible && !self.fold.folded(),
+            card_open: visible && self.card_cell.is_some(),
+            menu_open: self.menu_open,
+            drag: self.drag.is_some(),
+            preview: preview_card(),
+        }
+    }
+
+    /// A mouse press outside the visible notch: fold it at once (hover / hidden modes) and
+    /// close the card. Re-checked here: the watch's reading is up to 30 ms old.
+    fn on_outside_press(&mut self, cx: &mut Context<Self>) {
+        let effect = fold::outside_press(self.outside_inputs());
+        log::debug!("notch: press outside -> {effect:?}");
+        match effect {
+            fold::OutsidePress::Ignore => return,
+            fold::OutsidePress::CloseCard => {}
+            fold::OutsidePress::FoldAndClose => self.dismissed = true,
+        }
+        self.card_cell = None;
+        cx.notify();
+    }
+
+    /// Every `OUTSIDE_POLL_MS`, look for a new press of the left, right or middle button with
+    /// the pointer outside the window's visible shape. Polling `GetAsyncKeyState` sees the press
+    /// without taking it from the app it is meant for (no global mouse hook). The buttons
+    /// already down when the watch starts do not count, and this first read also clears stale
+    /// "pressed since" bits; a press begun inside stays held at the next polls, so it does not
+    /// count either. Lives only while `render` finds something to close.
+    fn watch_outside(&self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let hwnd = self.hwnd?;
+        let mut prev = win32::mouse_buttons().down;
+        Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(fold::OUTSIDE_POLL_MS))
+                .await;
+            let now = win32::mouse_buttons();
+            let edge = fold::press_edge(prev, now);
+            prev = now.down;
+            if edge
+                && win32::cursor_in_window(hwnd) == Some(false)
+                && this.update(cx, |v, cx| v.on_outside_press(cx)).is_err()
+            {
+                break;
+            }
+        }))
+    }
+
     fn flush_ops(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_empty() {
             return;
@@ -1027,12 +1108,19 @@ impl Render for NotchView {
         };
 
         // --- fold ---
+        let show_mode = self.d.settings.show_mode();
+        let fullscreen_fold = self.d.fullscreen && self.d.settings.fold_for_full_screen;
+        if self.dismissed && !fold::folds_when_left(show_mode, fullscreen_fold) {
+            // Switched to "always" (or the full-screen app left): nothing to keep folded.
+            self.dismissed = false;
+        }
         let inputs = FoldInputs {
-            show_mode: self.d.settings.show_mode(),
-            fullscreen_fold: self.d.fullscreen && self.d.settings.fold_for_full_screen,
+            show_mode,
+            fullscreen_fold,
             hovered: self.hovered,
             hold: self.drag.is_some() || self.menu_open || self.down.is_some(),
             grip_was_out: self.grip_was_out,
+            dismissed: self.dismissed,
         };
         let want = fold::want(inputs);
         let folded = fold::folded_target(want, self.left_at, now);
@@ -1065,6 +1153,13 @@ impl Render for NotchView {
         }
         if self.drag.is_some() || self.menu_open || !visible {
             self.card_cell = None;
+        }
+
+        // --- press outside: watched only while it would close something ---
+        if fold::outside_press(self.outside_inputs()) == fold::OutsidePress::Ignore {
+            self.outside_watch = None;
+        } else if self.outside_watch.is_none() {
+            self.outside_watch = self.watch_outside(cx);
         }
 
         // --- presses ---
@@ -1300,7 +1395,7 @@ impl NotchView {
             .relative()
             .w(px(fw))
             .h(px(fh))
-            .font_family("Segoe UI")
+            .font_family(codenotch_ui_kit::theme::fonts().text)
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
@@ -1584,7 +1679,7 @@ impl NotchView {
         let tail = l.tail_polygon(tail_u, 12);
         let tail_rim = geom::grow_from_base(&tail, BORDER * s * 1.5);
         // One material with the pill: same fill, `edge` hairline around card + tail, no seam.
-        let card_c = theme.pill;
+        let card_c = theme.notch_card;
         let rim_c = theme.edge;
         let glyph = self
             .d
@@ -1810,12 +1905,13 @@ fn fillets(l: &NotchLayout, fill: Hsla, line: Hsla) -> impl IntoElement {
     .size_full()
 }
 
-/// Percent figure font: Segoe UI semibold with tabular numerals (built once).
+/// Percent figure font: the settings text family, semibold, tabular numerals (built once, after
+/// the fonts were resolved at start-up).
 static FIGURE_FONT: std::sync::LazyLock<Font> = std::sync::LazyLock::new(|| Font {
     features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
     weight: FontWeight::SEMIBOLD,
     style: FontStyle::Normal,
-    ..gpui::font("Segoe UI")
+    ..gpui::font(codenotch_ui_kit::theme::fonts().text)
 });
 
 pub(crate) fn figure_font() -> Font {
@@ -1823,6 +1919,17 @@ pub(crate) fn figure_font() -> Font {
 }
 
 /// A provider mark: SVG tinted `color`, PNG override, or fallback letters.
+/// Claude's mark in its own orange (as T3 Code shows it, at the caller's opacity); every
+/// other mark in `color`.
+fn mark_color(path: &str, color: Hsla) -> Hsla {
+    if path.ends_with("/claude.svg") {
+        let orange: Hsla = gpui::rgb(0xD97757).into();
+        orange.opacity(color.a)
+    } else {
+        color
+    }
+}
+
 pub(crate) fn glyph_element(g: &Glyph, size: f32, color: Hsla, letters_px: f32) -> AnyElement {
     match g {
         Glyph::Svg(path) => svg()
@@ -1830,7 +1937,7 @@ pub(crate) fn glyph_element(g: &Glyph, size: f32, color: Hsla, letters_px: f32) 
             .w(px(size))
             .h(px(size))
             .flex_none()
-            .text_color(color)
+            .text_color(mark_color(path, color))
             .into_any_element(),
         Glyph::Png(p) => img(p.clone())
             .w(px(size))
@@ -2115,8 +2222,8 @@ fn card_row(r: &Row, s: f32, theme: &Theme, settings: &Settings) -> gpui::Div {
     if let Some((text, tone)) = &r.forecast {
         let color = match tone {
             ForecastTone::Muted => theme.muted_foreground,
-            ForecastTone::Warn => theme.watch,
-            ForecastTone::Critical => theme.crit,
+            ForecastTone::Warn => theme.warning,
+            ForecastTone::Critical => theme.critical,
         };
         d = d.child(small(text.clone()).text_color(color));
     }
@@ -2150,38 +2257,53 @@ pub(crate) fn card_content<V: 'static>(
             .text_color(theme.muted_foreground)
             .child(text)
     };
+    // Header: the provider glyph, then the title with the account line under it, both lines
+    // starting at the title's left edge (the glyph is centred on the title line).
     let mut d = div().flex().flex_col().w_full().flex_none().child(
         div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(px(8.0 * s))
-            .mb(px(2.0 * s))
-            .child(glyph_element(glyph, 18.0 * s, theme.foreground, 13.0 * s))
+            .mb(px(if m.account_line.is_some() { 4.0 } else { 2.0 } * s))
             .child(
                 div()
-                    .text_size(px(16.0 * s))
-                    .line_height(px(21.0 * s))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(m.title.clone()),
+                    .flex_none()
+                    .h(px(21.0 * s))
+                    .flex()
+                    .items_center()
+                    .child(glyph_element(glyph, 18.0 * s, theme.foreground, 13.0 * s)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0 * s))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(15.0 * s))
+                            .line_height(px(21.0 * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(m.title.clone()),
+                    )
+                    .when_some(m.account_line.clone(), |d, line| {
+                        d.child(
+                            div()
+                                .text_size(px(12.0 * s))
+                                .line_height(px(16.0 * s))
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(line),
+                        )
+                    }),
             ),
     );
-    if let Some(line) = &m.account_line {
-        d = d.child(
-            div()
-                .mt(px(-6.0 * s))
-                .mb(px(10.0 * s))
-                .text_size(px(11.0 * s))
-                .line_height(px(15.0 * s))
-                .text_color(theme.muted_foreground)
-                .child(line.clone()),
-        );
-    }
     if let Some(line) = &m.stale_line {
         d = d.child(
             div()
-                .text_size(px(11.0 * s))
+                .text_size(px(12.0 * s))
                 .line_height(px(15.0 * s))
                 .text_color(theme.muted_foreground)
                 .child(line.clone()),
@@ -2199,8 +2321,8 @@ pub(crate) fn card_content<V: 'static>(
                         .mt(px(12.0 * s))
                         .text_size(px(12.0 * s))
                         .line_height(px(16.0 * s))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.foreground)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.secondary_foreground)
                         .child(heading.clone()),
                 );
                 let mut boxed = div()
@@ -2233,21 +2355,23 @@ pub(crate) fn card_content<V: 'static>(
                 .child(
                     div()
                         .id("sign-in")
-                        .text_size(px(11.0 * s))
-                        .line_height(px(14.0 * s))
-                        .px(px(9.0 * s))
-                        .py(px(6.0 * s))
-                        .rounded(px(7.0 * s))
-                        .bg(theme.control)
+                        .text_size(px(12.0 * s))
+                        .line_height(px(16.0 * s))
+                        .font_weight(FontWeight::MEDIUM)
+                        .px(px(10.0 * s))
+                        .py(px(5.0 * s))
+                        .rounded(px(8.0 * s))
                         .border_1()
                         .border_color(theme.input)
                         .text_color(theme.foreground)
                         .when(busy, |d| d.opacity(0.5))
                         .when(!busy, |d| {
-                            let (h, hl) = (theme.control_hover, theme.input);
-                            d.hover(move |st| st.bg(h).border_color(hl)).on_click(
-                                cx.listener(move |v, _, _, cx| sign_in(v, id.clone(), cx)),
-                            )
+                            let (h, p) = (theme.accent, theme.sidebar_accent);
+                            d.hover(move |st| st.bg(h))
+                                .active(move |st| st.bg(p))
+                                .on_click(
+                                    cx.listener(move |v, _, _, cx| sign_in(v, id.clone(), cx)),
+                                )
                         })
                         .child(sign.label.clone()),
                 ),
@@ -2277,7 +2401,7 @@ fn card_sessions<V: 'static>(
         .child(
             div()
                 .mb(px(2.0 * s))
-                .text_size(px(11.0 * s))
+                .text_size(px(12.0 * s))
                 .line_height(px(15.0 * s))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
@@ -2312,7 +2436,7 @@ fn card_sessions<V: 'static>(
             .px(px(6.0 * s))
             .py(px(4.0 * s))
             .rounded(px(6.0 * s))
-            .text_size(px(11.0 * s))
+            .text_size(px(12.0 * s))
             .line_height(px(15.0 * s))
             .text_color(theme.foreground)
             .when(attention, |d| d.bg(row_bg))
@@ -2346,12 +2470,15 @@ fn card_sessions<V: 'static>(
                 theme.accent
             };
             line = line.child(
-                div()
+                gpui::svg()
                     .flex_none()
-                    .font_family(theme.fonts.icons)
-                    .text_size(px(9.0 * s))
-                    .text_color(theme.muted_foreground)
-                    .child(if expanded { "\u{E70E}" } else { "\u{E70D}" }),
+                    .path(codenotch_ui_kit::assets::icon_path(if expanded {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    }))
+                    .size(px((12.0 * s).round()))
+                    .text_color(theme.muted_foreground),
             );
             list = list.child(
                 line.id(gpui::SharedString::from(format!(
@@ -2371,7 +2498,7 @@ fn card_sessions<V: 'static>(
                 div()
                     .px(px(12.0 * s))
                     .py(px(5.0 * s))
-                    .text_size(px(11.0 * s))
+                    .text_size(px(12.0 * s))
                     .line_height(px(16.0 * s))
                     .text_color(theme.foreground)
                     .child(detail.clone()),
@@ -2381,7 +2508,7 @@ fn card_sessions<V: 'static>(
     if let Some(more) = &m.more {
         list = list.child(
             div()
-                .text_size(px(11.0 * s))
+                .text_size(px(12.0 * s))
                 .line_height(px(15.0 * s))
                 .text_color(theme.muted_foreground)
                 .child(more.clone()),

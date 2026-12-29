@@ -77,7 +77,8 @@ pub struct Tuning {
     /// Analytics period after the first run.
     pub analytics_every: Duration,
     /// First automatic update check after start, unless `updateMode` is off (`None` = never
-    /// automatic).
+    /// automatic). Zero by default: at once, on the updater's own thread. A failed automatic
+    /// check is retried sooner than `update_every` (`update::Backoff`).
     pub update_delay: Option<Duration>,
     /// Period of the automatic update checks.
     pub update_every: Duration,
@@ -103,9 +104,9 @@ impl Default for Tuning {
             max_workers: 4,
             stagger_secs: 2,
             save_debounce: Duration::from_secs(2),
-            analytics_delay: Some(Duration::from_secs(10)),
+            analytics_delay: Some(Duration::from_secs(2)),
             analytics_every: Duration::from_secs(15 * 60),
-            update_delay: Some(Duration::from_secs(20)),
+            update_delay: Some(Duration::ZERO),
             update_every: Duration::from_secs(6 * 3600),
             prune_delay: Duration::from_secs(60),
             prune_every: Duration::from_secs(3600),
@@ -136,7 +137,9 @@ pub struct EngineOptions {
     pub clock: Option<Clock>,
     /// `codenotch-hook.exe` for `InstallHooks`. `None` (default) = next to the running exe.
     pub hook_exe: Option<PathBuf>,
-    /// Config load error to show in the first snapshot (`Config::load_or_default`).
+    /// Config load error to show in the first snapshot (`Config::load_or_default`). When set,
+    /// the engine runs on the defaults it was given but never writes the config file on its own;
+    /// only an explicit `SaveConfig` does, after copying the file to a new backup.
     pub storage_error: Option<String>,
     pub tuning: Tuning,
     /// Self-update wiring.
@@ -148,6 +151,9 @@ pub struct EngineOptions {
 pub struct UpdateOptions {
     /// Start the updater thread (`EngineOptions::system`: on; tests: off unless they test it).
     pub enabled: bool,
+    /// Checks only, never an install (an asked one is a dry run): the hot-reload dev session,
+    /// which runs from a copy of the exes (see [`update::UpdaterSetup::check_only`]).
+    pub check_only: bool,
     /// The running exe, whose folder is replaced. `None` = `std::env::current_exe()`.
     pub exe: Option<PathBuf>,
     /// Arguments to start the new version with (the app's own, minus update flags).
@@ -218,12 +224,15 @@ pub fn updater_setup(
         allow_file: cfg!(debug_assertions) || url_override.is_some(),
         url_override,
         allow_dev: env.var(update::ALLOW_DEV_ENV).as_deref() == Some("1"),
+        check_only: opts.check_only,
+        dry_run_dir: std::env::temp_dir(),
         first_check: tuning.update_delay,
         every: tuning.update_every,
         clock,
         relaunch: opts.relaunch.clone().unwrap_or_else(update::spawn_relaunch),
         args: opts.args.clone(),
         retry: update::Retry::DEFAULT,
+        backoff: update::Backoff::DEFAULT,
     }
 }
 
@@ -258,9 +267,13 @@ impl EngineHandle {
         self.analytics.clone()
     }
 
-    /// Ask the engine to stop (state is flushed, activity stopped) and wait for it.
+    /// Ask the engine to stop (state is flushed, activity stopped) and wait for it. The stop
+    /// goes through the command channel, behind any command sent before it (a `SaveConfig`
+    /// flushed by the UI on its way out is written first).
     pub fn shutdown(mut self) {
-        let _ = self.internal.send(Msg::Cmd(Command::Quit));
+        if self.commands.send(Command::Quit).is_err() {
+            let _ = self.internal.send(Msg::Cmd(Command::Quit));
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

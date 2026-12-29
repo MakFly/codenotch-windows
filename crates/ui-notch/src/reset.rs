@@ -411,13 +411,13 @@ impl Render for ResetCardView {
         let (card, tail) = reset_layout(self.edge, self.notch_visible);
         let dy = (1.0 - k) * 5.0 * s;
         let muted = t.muted_foreground;
-        // Same severity palette as the notch's rings.
+        // Same severity palette as the notch's rings (the dot); the words use the text tone.
         let ample = t.ample;
         let hover_bg = t.accent;
         let tail_pts: Option<Vec<Pt>> =
             tail.map(|v| v.into_iter().map(|(x, y)| (x * s, y * s + dy)).collect());
-        // The pill's material: same fill, `edge` hairline around card + tail, no seam.
-        let card_color = t.pill;
+        // The raised surface, `edge` hairline around card + tail, no seam.
+        let card_color = t.notch_card;
         let line = t.edge;
 
         let glyph_el = crate::notch::glyph_element(&self.glyph, 21.0 * s, t.foreground, 15.0 * s);
@@ -449,14 +449,14 @@ impl Render for ResetCardView {
                                 div()
                                     .text_size(px(14.0 * s))
                                     .line_height(px(19.0 * s))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.foreground)
                                     .truncate()
                                     .child(self.content.title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0 * s))
+                                    .text_size(px(12.0 * s))
                                     .line_height(px(15.0 * s))
                                     .text_color(muted)
                                     .truncate()
@@ -490,7 +490,7 @@ impl Render for ResetCardView {
                     .gap(px(8.0 * s))
                     .text_size(px(12.0 * s))
                     .line_height(px(16.0 * s))
-                    .text_color(ample)
+                    .text_color(t.success)
                     .child(
                         div()
                             .flex_none()
@@ -506,7 +506,7 @@ impl Render for ResetCardView {
                     div()
                         .mt(px(8.0 * s))
                         .ml(px(16.0 * s))
-                        .text_size(px(11.0 * s))
+                        .text_size(px(12.0 * s))
                         .line_height(px(15.0 * s))
                         .text_color(muted)
                         .truncate()
@@ -517,7 +517,7 @@ impl Render for ResetCardView {
         div()
             .size_full()
             .relative()
-            .font_family("Segoe UI")
+            .font_family(t.fonts.text)
             .text_size(px(13.0 * s))
             .opacity(k)
             .child(

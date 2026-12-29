@@ -1,14 +1,20 @@
 //! Theme tokens.
 //!
-//! * Notch pill and rings (`pill`, `edge`, `track`, `ink` …) and the grade
-//!   colours (`ample` / `watch` / `crit`). The notch's hover card and the reset card are
-//!   drawn in the pill's material (`pill` surface, `edge` hairline, `track` bar tracks) and their
-//!   progress bars use the same grade colours as the rings: one severity palette on the notch.
-//! * The settings window, menus and toasts use the shadcn/ui v4 "neutral" palette (light and dark `:root` / `.dark` variables:
-//!   `background`, `card`, `popover`, `muted`, `primary`, `accent`, `border`, `input`, `ring`,
-//!   `destructive`, `sidebar*`), plus Tailwind status tones for warning / critical / success.
-//!   Monochrome: no system accent colour.
-//! * Fonts: [`Fonts`], resolved once by [`resolve_fonts`] (Segoe UI Variable when installed).
+//! T3 Code's appearance in both modes: neutral zinc surfaces (black and #111 in dark, near-white
+//! and white in light), hairline borders instead of shadows, one blue primary kept for the
+//! view's primary action, switches that are on, focus and selection, and Tailwind's emerald /
+//! amber / red for status.
+//!
+//! * Settings window, menus, toasts: `background` (page), `sidebar`, `card` (the raised
+//!   surface holding rows), `popover` with `popover_border`, `border` (hairline), `input`
+//!   (control border), text in three strengths (`foreground`, `secondary_foreground`,
+//!   `muted_foreground`), `primary` (blue) with `primary_foreground`, `info` for blue text.
+//! * Status text (`success` / `warning` / `critical`) passes 4.5:1 on the page, the sidebar
+//!   and the raised surface; the fills (`ample` / `watch` / `crit`) reach 3:1 as meters and
+//!   rings. Status is never told by colour alone (a word or a figure goes with it).
+//! * Notch pill (`pill`, the page tone), its cards (`notch_card`, the raised surface), `edge`,
+//!   `track`, `ink` … share the settings tones, so the notch family reads with the window.
+//! * Fonts: [`Fonts`], resolved once by [`resolve_fonts`] (the bundled Inter for all text).
 //!
 //! One resolved [`Theme`] per window, from `settings.theme` and the OS app theme
 //! ([`Theme::resolve`] / [`Theme::for_settings`]). Every window follows it: the notch, its hover
@@ -17,28 +23,33 @@
 use codenotch_core::config::{ColorTransition, Settings, ThemeMode};
 use codenotch_core::format::{grade, ramp, Grade};
 use codenotch_core::model::ProviderKind;
-use gpui::{hsla, rgb, rgba, Hsla, Rgba, WindowAppearance};
+use gpui::{hsla, rgb, Hsla, Rgba, WindowAppearance};
 use std::sync::OnceLock;
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
-fn ca(hex_rgba: u32) -> Hsla {
-    rgba(hex_rgba).into()
+
+/// `fg` at `alpha` over `hex` (a translucent hairline / fill), as an alpha colour.
+fn over(fg: u32, alpha: f32) -> Hsla {
+    c(fg).opacity(alpha)
+}
+
+/// `fg` at `alpha` flattened onto the opaque `bg` (an opaque tint of a surface).
+fn mix(fg: u32, bg: u32, alpha: f32) -> Hsla {
+    lerp(c(bg), c(fg), alpha)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Fonts
 // ---------------------------------------------------------------------------------------------
 
-/// Font families of the settings window.
+/// Font families of every window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fonts {
-    /// Body text ("Segoe UI Variable Text", else "Segoe UI").
+    /// All text, headings included: the bundled Inter, else "Segoe UI".
     pub text: &'static str,
-    /// Page titles ("Segoe UI Variable Display", else "Segoe UI").
-    pub display: &'static str,
-    /// Glyphs ("Segoe Fluent Icons" on Windows 11, else "Segoe MDL2 Assets").
+    /// Window caption glyphs ("Segoe Fluent Icons" on Windows 11, else "Segoe MDL2 Assets").
     pub icons: &'static str,
 }
 
@@ -46,19 +57,21 @@ impl Fonts {
     /// Used until [`resolve_fonts`] ran (and in tests).
     pub const DEFAULT: Fonts = Fonts {
         text: "Segoe UI",
-        display: "Segoe UI",
         icons: "Segoe Fluent Icons",
     };
 
-    /// Pick the best installed family of each role from the system's family names.
+    /// Pick the best installed family of each role from the system's family names (the
+    /// bundled Inter is among them once registered).
     pub fn pick(installed: &[String]) -> Fonts {
         let has = |name: &str| installed.iter().any(|f| f.eq_ignore_ascii_case(name));
         let first = |options: &[&'static str], fallback: &'static str| {
             options.iter().copied().find(|f| has(f)).unwrap_or(fallback)
         };
         Fonts {
-            text: first(&["Segoe UI Variable Text", "Segoe UI"], "Segoe UI"),
-            display: first(&["Segoe UI Variable Display", "Segoe UI"], "Segoe UI"),
+            text: first(
+                &[crate::assets::INTER, "Inter Variable", "Inter", "Segoe UI"],
+                "Segoe UI",
+            ),
             icons: first(
                 &["Segoe Fluent Icons", "Segoe MDL2 Assets"],
                 "Segoe Fluent Icons",
@@ -69,17 +82,70 @@ impl Fonts {
 
 static FONTS: OnceLock<Fonts> = OnceLock::new();
 
-/// Resolve the font families once from the platform text system (called by [`crate::init`]).
+/// Register the bundled Inter and resolve the font families once (called by [`crate::init`]).
 pub fn resolve_fonts(cx: &gpui::App) {
+    crate::assets::register_fonts(cx);
     let installed = cx.text_system().all_font_names();
     let fonts = Fonts::pick(&installed);
-    log::debug!("settings fonts: {fonts:?}");
+    log::debug!("window fonts: {fonts:?}");
     let _ = FONTS.set(fonts);
 }
 
 /// The resolved fonts ([`Fonts::DEFAULT`] before [`resolve_fonts`]).
 pub fn fonts() -> Fonts {
     FONTS.get().copied().unwrap_or(Fonts::DEFAULT)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------------------------
+
+/// The fixed colours of the two appearances (hex), named after their role (T3 Code's
+/// neutral zinc scale, its blue primary and Tailwind's status hues).
+pub mod palette {
+    /// Dark: page and sidebar (and notch pill), raised surface (cards, popovers), text.
+    pub const DARK_PAGE: u32 = 0x000000;
+    pub const DARK_RAISED: u32 = 0x111111;
+    pub const DARK_TEXT: u32 = 0xF5F5F5;
+    pub const DARK_SIDEBAR_TEXT: u32 = 0xF1F3F7;
+    pub const DARK_SECONDARY: u32 = 0xD4D4D4;
+    pub const DARK_MUTED: u32 = 0xA1A1A1;
+    pub const DARK_PRIMARY: u32 = 0x346BF1;
+    /// Blue as text on dark (the primary is too dark for 4.5:1).
+    pub const DARK_INFO: u32 = 0x51A2FF;
+    pub const DARK_SUCCESS: u32 = 0x00D492;
+    pub const DARK_WARNING: u32 = 0xFFB900;
+    pub const DARK_ERROR: u32 = 0xFF6467;
+    /// Meter and ring fills: emerald, amber and red 500.
+    pub const DARK_FILL_OK: u32 = 0x00BC7D;
+    pub const DARK_FILL_WATCH: u32 = 0xFE9A00;
+    pub const DARK_FILL_CRIT: u32 = 0xFB2C36;
+    /// Light: page, sidebar (rows hover / selected), raised surface, quiet fill, hover fill.
+    pub const LIGHT_PAGE: u32 = 0xFCFCFC;
+    pub const LIGHT_SIDEBAR: u32 = 0xFAFAFA;
+    pub const LIGHT_RAISED: u32 = 0xFFFFFF;
+    pub const LIGHT_MUTED_FILL: u32 = 0xFAFAFA;
+    pub const LIGHT_ACCENT: u32 = 0xF4F4F5;
+    pub const LIGHT_BORDER: u32 = 0xE4E4E7;
+    pub const LIGHT_INPUT: u32 = 0xD4D4D8;
+    pub const LIGHT_TEXT: u32 = 0x18181B;
+    pub const LIGHT_SECONDARY: u32 = 0x27272A;
+    pub const LIGHT_MUTED: u32 = 0x71717B;
+    pub const LIGHT_PRIMARY: u32 = 0x1B4ED8;
+    pub const LIGHT_INFO: u32 = 0x1D4ED8;
+    pub const LIGHT_SUCCESS: u32 = 0x007A55;
+    pub const LIGHT_WARNING: u32 = 0xBB4D00;
+    pub const LIGHT_ERROR: u32 = 0xC10007;
+    /// Meter and ring fills: emerald, amber and red 600 (3:1 on white).
+    pub const LIGHT_FILL_OK: u32 = 0x009966;
+    pub const LIGHT_FILL_WATCH: u32 = 0xE17100;
+    pub const LIGHT_FILL_CRIT: u32 = 0xE7000B;
+    /// Both: the settings sidebar's update button only (Apple's button blue, its hover and
+    /// pressed shades, and a darker step for the download progress).
+    pub const UPDATE_BLUE: u32 = 0x0071E3;
+    pub const UPDATE_BLUE_HOVER: u32 = 0x0077ED;
+    pub const UPDATE_BLUE_ACTIVE: u32 = 0x006EDB;
+    pub const UPDATE_BLUE_PROGRESS: u32 = 0x0062C4;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -92,14 +158,20 @@ pub struct Theme {
     pub dark: bool,
     pub fonts: Fonts,
     // --- notch pill & rings ---
+    /// Pill fill: the page tone (black / white).
     pub pill: Hsla,
+    /// Hover card, reset card and the strip's card: the raised surface.
+    pub notch_card: Hsla,
+    /// Hairline around the pill and its cards.
     pub edge: Hsla,
+    /// Outline of the folded rest pill (a little stronger: it stands alone on the desktop).
     pub rest_edge: Hsla,
-    /// Ring track and the notch card's bar track: a faint grey on the pill.
+    /// Ring track and the notch card's bar track.
     pub track: Hsla,
     /// Inner disc behind the glyph. Equal to `pill` (the glyph sits on the plain pill); kept for
     /// callers that paint a ring on another surface.
     pub hole: Hsla,
+    /// Grade fills (rings, meters): emerald, amber, red.
     pub ample: Hsla,
     pub watch: Hsla,
     pub crit: Hsla,
@@ -108,62 +180,79 @@ pub struct Theme {
     pub ink2: Hsla,
     /// Unknown grade on the pill.
     pub ink_dim: Hsla,
-    // --- shadcn/ui neutral ---
-    /// Window background.
+    // --- settings window ---
+    /// Page background (the content side of the window).
     pub background: Hsla,
     /// Body text.
     pub foreground: Hsla,
-    /// Card surface (settings cards, notch hover card, reset card).
+    /// Second text strength: plans, identities, meter figures' captions.
+    pub secondary_foreground: Hsla,
+    /// The raised surface holding a group of rows (also the notch-card-like drag preview).
     pub card: Hsla,
-    /// Outer shell of a section card (settings sections, stats cards): a tinted surface one
-    /// step off `background` that holds the section header and frames an inner `card` panel.
-    pub shell: Hsla,
-    /// Popover surface (menus, dropdown lists, toasts).
+    /// Popover surface (menus, dropdown lists, tooltips, toasts, dialogs).
     pub popover: Hsla,
-    /// Card / popover / divider border.
+    /// Popover outline: 10 % of the text colour.
+    pub popover_border: Hsla,
+    /// Hairline: surface outline, row dividers.
     pub border: Hsla,
-    /// Control border (inputs, outline buttons, select triggers) and the unchecked switch track.
+    /// Control border (inputs, outline buttons, select triggers, the off switch).
     pub input: Hsla,
-    /// Focus ring (drawn at ~50 % alpha, 3 px) and the focused input border.
+    /// Focus ring border and the focused input border: the primary.
     pub ring: Hsla,
-    /// Muted surface (progress / chart tracks).
+    /// Quiet fill: meter / chart tracks, segmented control well.
     pub muted: Hsla,
-    /// Secondary text (descriptions, captions, statuses).
+    /// Third text strength: descriptions, captions, statuses.
     pub muted_foreground: Hsla,
-    /// Primary fill (default button, checked switch, slider range, chart bars).
+    /// The primary (blue): the view's one primary action, switches that are on, selection.
     pub primary: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_active: Hsla,
     /// Text on `primary`.
     pub primary_foreground: Hsla,
-    /// Hover / selected fill of ghost items (menu items, nav, icon buttons).
+    /// Blue as text (links, the info tone): 4.5:1 on every surface.
+    pub info: Hsla,
+    /// Hover fill of ghost items (menu items, icon buttons).
     pub accent: Hsla,
+    /// Destructive text (menu entries, quiet destructive buttons).
     pub destructive: Hsla,
-    /// Fill of outline controls (light: background; dark: `input` at 30 %).
+    /// Fill of a destructive button (text `primary_foreground`).
+    pub destructive_fill: Hsla,
+    /// Fill of text boxes and select triggers.
     pub control: Hsla,
-    /// Hovered outline control (light: accent; dark: `input` at 50 %).
+    /// Hovered select trigger / outline button.
     pub control_hover: Hsla,
-    /// Navigation pane.
+    /// Navigation pane (a flat tone meeting the page at one hairline).
     pub sidebar: Hsla,
-    pub sidebar_border: Hsla,
+    /// Text of the navigation pane.
+    pub sidebar_foreground: Hsla,
     /// Hovered navigation item.
+    pub sidebar_hover: Hsla,
+    /// Selected navigation item.
     pub sidebar_accent: Hsla,
-    /// Warm brand accent marking the current navigation item.
-    pub sidebar_active_icon: Hsla,
-    // --- status (Tailwind 600 on light, 400 on dark) ---
+    // --- status ---
     pub success: Hsla,
     pub warning: Hsla,
     pub critical: Hsla,
     /// Close caption button hover (Windows convention, white glyph).
     pub caption_close: Hsla,
-    /// Cards get a `shadow-sm` (light only).
-    pub card_shadow: bool,
+    // --- update button ---
+    /// Reserved for the settings sidebar's update button, nothing else: Apple's button blue
+    /// (#0071E3) in both themes, so the one "a new version is waiting" call stands apart from
+    /// the theme's own primary. Text on it is fully opaque white (4.7:1).
+    pub update_button: Hsla,
+    /// Hovered update button: Apple's hover blue #0077ED. White on it is 4.3:1, a little under
+    /// 4.5:1; kept as Apple has it (the hover lasts only while the pointer is on it).
+    pub update_button_hover: Hsla,
+    /// Pressed update button: Apple's #006EDB (white 4.9:1).
+    pub update_button_active: Hsla,
+    /// Download progress filling the update button: the blue a step darker (white 5.9:1).
+    pub update_button_progress: Hsla,
     // --- charts (series colours: see `provider_color` / `model_color`) ---
     /// "Others" series and swatch: a neutral grey.
     pub chart_others: Hsla,
     /// A single series not tied to a provider (sessions of every provider): neutral.
     pub chart_neutral: Hsla,
-    // --- statistics summary: ×N text of a plan that pays off (gauge fill: `success`) ---
-    pub analytics_plan_positive: Hsla,
-    // --- activity heatmap (GitHub contribution levels 0..=4) ---
+    // --- activity heatmap: one blue ramp from the quiet surface up (levels 0..=4) ---
     pub heat_0: Hsla,
     pub heat_1: Hsla,
     pub heat_2: Hsla,
@@ -175,109 +264,130 @@ pub struct Theme {
 
 impl Theme {
     pub fn dark() -> Self {
+        use palette::*;
+        let primary = c(DARK_PRIMARY);
+        let heat = |k: f32| lerp(c(DARK_RAISED), primary, k);
         Self {
             dark: true,
             fonts: fonts(),
-            pill: c(0x000000),
-            edge: c(0x2e2e2e),
-            rest_edge: c(0x5c5c5c),
-            track: c(0x2a2a2a),
-            hole: c(0x000000),
-            ample: c(0x00ff88),
-            watch: c(0xf2ff00),
-            crit: c(0xff3f00),
-            ink: c(0xffffff),
-            ink2: c(0xe8e8ea),
-            ink_dim: c(0x808080),
-            background: c(0x0a0a0a),
-            foreground: c(0xfafafa),
-            card: c(0x171717),
-            // Between the page (#0a0a0a) and the inner panel (`card`, #171717).
-            shell: c(0x111111),
-            popover: c(0x171717),
-            border: ca(0xffffff1a),
-            input: ca(0xffffff26),
-            ring: c(0x737373),
-            muted: c(0x262626),
-            muted_foreground: c(0xa1a1a1),
-            primary: c(0xe5e5e5),
-            primary_foreground: c(0x171717),
-            accent: c(0x262626),
-            destructive: c(0xff6467),
-            control: ca(0xffffff0b),
-            control_hover: ca(0xffffff13),
-            sidebar: c(0x171717),
-            sidebar_border: ca(0xffffff1a),
-            sidebar_accent: c(0x262626),
-            sidebar_active_icon: c(0xff9b7d),
-            success: c(0x4ade80),
-            warning: c(0xfbbf24),
-            critical: c(0xf87171),
+            pill: c(DARK_PAGE),
+            notch_card: c(DARK_RAISED),
+            edge: mix(0xFFFFFF, DARK_PAGE, 0.10),
+            rest_edge: mix(0xFFFFFF, DARK_PAGE, 0.24),
+            track: mix(0xFFFFFF, DARK_PAGE, 0.14),
+            hole: c(DARK_PAGE),
+            ample: c(DARK_FILL_OK),
+            watch: c(DARK_FILL_WATCH),
+            crit: c(DARK_FILL_CRIT),
+            ink: c(DARK_TEXT),
+            ink2: c(DARK_TEXT),
+            ink_dim: c(DARK_MUTED),
+            background: c(DARK_PAGE),
+            foreground: c(DARK_TEXT),
+            secondary_foreground: c(DARK_SECONDARY),
+            card: c(DARK_RAISED),
+            popover: c(DARK_RAISED),
+            popover_border: over(DARK_TEXT, 0.10),
+            border: over(0xFFFFFF, 0.08),
+            input: over(0xFFFFFF, 0.11),
+            ring: primary,
+            muted: over(0xFFFFFF, 0.06),
+            muted_foreground: c(DARK_MUTED),
+            primary,
+            // T3's `bg-primary/90` over black.
+            primary_hover: lerp(primary, c(DARK_PAGE), 0.10),
+            primary_active: lerp(primary, c(DARK_PAGE), 0.18),
+            primary_foreground: c(0xFFFFFF),
+            info: c(DARK_INFO),
+            accent: over(0xFFFFFF, 0.04),
+            destructive: c(DARK_ERROR),
+            destructive_fill: c(0xE7000B),
+            control: over(0xFFFFFF, 0.11 * 0.32),
+            control_hover: over(0xFFFFFF, 0.11 * 0.64),
+            sidebar: c(DARK_PAGE),
+            sidebar_foreground: c(DARK_SIDEBAR_TEXT),
+            sidebar_hover: over(DARK_SIDEBAR_TEXT, 0.08),
+            sidebar_accent: over(DARK_SIDEBAR_TEXT, 0.07),
+            success: c(DARK_SUCCESS),
+            warning: c(DARK_WARNING),
+            critical: c(DARK_ERROR),
             caption_close: c(0xc42b1c),
-            card_shadow: false,
-            chart_others: c(0x737373),
-            chart_neutral: c(0xd4d4d4),
-            analytics_plan_positive: c(0x4ade80),
-            // Level 0 a step above the card (#171717) so empty days still read as cells.
-            heat_0: c(0x232323),
-            heat_1: c(0x155d34),
-            heat_2: c(0x1e8a44),
-            heat_3: c(0x2db555),
-            heat_4: c(0x4ae168),
-            heat_border: ca(0xffffff0f),
+            update_button: c(UPDATE_BLUE),
+            update_button_hover: c(UPDATE_BLUE_HOVER),
+            update_button_active: c(UPDATE_BLUE_ACTIVE),
+            update_button_progress: c(UPDATE_BLUE_PROGRESS),
+            chart_others: c(0x8A8A93),
+            chart_neutral: c(DARK_SECONDARY),
+            heat_0: mix(0xFFFFFF, DARK_RAISED, 0.06),
+            heat_1: heat(0.42),
+            heat_2: heat(0.60),
+            heat_3: heat(0.80),
+            heat_4: heat(1.0),
+            heat_border: over(0xFFFFFF, 0.06),
         }
     }
 
     pub fn light() -> Self {
+        use palette::*;
+        let primary = c(LIGHT_PRIMARY);
+        let heat = |k: f32| lerp(c(LIGHT_RAISED), primary, k);
         Self {
             dark: false,
             fonts: fonts(),
-            pill: c(0xf5f5f7),
-            edge: c(0xd2d2d7),
-            rest_edge: c(0x86868b),
-            track: ca(0x00000014),
-            hole: c(0xf5f5f7),
-            ample: c(0x00a356),
-            watch: c(0xd17c00),
-            crit: c(0xff3f00),
-            ink: c(0x1d1d1f),
-            ink2: c(0x1d1d1f),
-            ink_dim: c(0x6b6b6b),
-            background: c(0xffffff),
-            foreground: c(0x0a0a0a),
-            card: c(0xffffff),
-            // `muted`: a light grey under the white inner panel.
-            shell: c(0xf5f5f5),
-            popover: c(0xffffff),
-            border: c(0xe5e5e5),
-            input: c(0xe5e5e5),
-            ring: c(0xa1a1a1),
-            muted: c(0xf5f5f5),
-            muted_foreground: c(0x737373),
-            primary: c(0x171717),
-            primary_foreground: c(0xfafafa),
-            accent: c(0xf5f5f5),
-            destructive: c(0xe7000b),
-            control: c(0xffffff),
-            control_hover: c(0xf5f5f5),
-            sidebar: c(0xfafafa),
-            sidebar_border: c(0xe5e5e5),
-            sidebar_accent: c(0xf5f5f5),
-            sidebar_active_icon: c(0xa43b23),
-            success: c(0x16a34a),
-            warning: c(0xd97706),
-            critical: c(0xdc2626),
+            pill: c(LIGHT_RAISED),
+            notch_card: c(LIGHT_RAISED),
+            edge: c(LIGHT_BORDER),
+            rest_edge: c(LIGHT_INPUT),
+            track: c(LIGHT_BORDER),
+            hole: c(LIGHT_RAISED),
+            ample: c(LIGHT_FILL_OK),
+            watch: c(LIGHT_FILL_WATCH),
+            crit: c(LIGHT_FILL_CRIT),
+            ink: c(LIGHT_TEXT),
+            ink2: c(LIGHT_TEXT),
+            ink_dim: c(LIGHT_MUTED),
+            background: c(LIGHT_PAGE),
+            foreground: c(LIGHT_TEXT),
+            secondary_foreground: c(LIGHT_SECONDARY),
+            card: c(LIGHT_RAISED),
+            popover: c(LIGHT_RAISED),
+            popover_border: over(LIGHT_TEXT, 0.10),
+            border: c(LIGHT_BORDER),
+            input: c(LIGHT_INPUT),
+            ring: primary,
+            muted: c(LIGHT_ACCENT),
+            muted_foreground: c(LIGHT_MUTED),
+            primary,
+            // T3's `bg-primary/90` over white.
+            primary_hover: lerp(primary, c(LIGHT_RAISED), 0.10),
+            primary_active: lerp(primary, c(LIGHT_TEXT), 0.15),
+            primary_foreground: c(0xFFFFFF),
+            info: c(LIGHT_INFO),
+            accent: c(LIGHT_ACCENT),
+            destructive: c(LIGHT_ERROR),
+            destructive_fill: c(0xE7000B),
+            control: c(LIGHT_RAISED),
+            control_hover: c(LIGHT_MUTED_FILL),
+            sidebar: c(LIGHT_SIDEBAR),
+            sidebar_foreground: c(LIGHT_TEXT),
+            sidebar_hover: c(LIGHT_PAGE),
+            sidebar_accent: c(LIGHT_RAISED),
+            success: c(LIGHT_SUCCESS),
+            warning: c(LIGHT_WARNING),
+            critical: c(LIGHT_ERROR),
             caption_close: c(0xc42b1c),
-            card_shadow: true,
-            chart_others: c(0xa3a3a3),
-            chart_neutral: c(0x404040),
-            analytics_plan_positive: c(0x166534),
-            heat_0: c(0xebedf0),
-            heat_1: c(0x9be9a8),
-            heat_2: c(0x40c463),
-            heat_3: c(0x30a14e),
-            heat_4: c(0x216e39),
-            heat_border: ca(0x0000000f),
+            update_button: c(UPDATE_BLUE),
+            update_button_hover: c(UPDATE_BLUE_HOVER),
+            update_button_active: c(UPDATE_BLUE_ACTIVE),
+            update_button_progress: c(UPDATE_BLUE_PROGRESS),
+            chart_others: c(0x9F9FA9),
+            chart_neutral: c(LIGHT_SECONDARY),
+            heat_0: c(LIGHT_ACCENT),
+            heat_1: heat(0.30),
+            heat_2: heat(0.50),
+            heat_3: heat(0.74),
+            heat_4: heat(1.0),
+            heat_border: over(LIGHT_TEXT, 0.06),
         }
     }
 
@@ -316,7 +426,7 @@ impl Theme {
         }
     }
 
-    /// Series colour of a provider: a fixed hue per provider (Claude coral, Codex teal-green,
+    /// Series colour of a provider: a fixed hue per provider (Claude orange, Codex teal-green,
     /// ...), the same in both themes; only the lightness moves a little for contrast.
     pub fn provider_color(&self, p: &ProviderKind) -> Hsla {
         let (h, s, l_light, l_dark) = provider_tone(p);
@@ -372,25 +482,27 @@ impl Theme {
 }
 
 /// (hue in degrees, saturation, lightness in light, lightness in dark) of a provider's series
-/// colour. Hues are spread so no two providers read alike; unknown ids get a hashed hue.
+/// colour. Hues are spread so no two providers read alike; saturation is held back so the
+/// series sit with the neutral surfaces instead of glowing on them, and every series keeps
+/// 3:1 on black and on white. Unknown ids get a hashed hue.
 fn provider_tone(p: &ProviderKind) -> (f32, f32, f32, f32) {
     match p {
-        ProviderKind::Claude => (15.0, 0.78, 0.56, 0.62),
-        ProviderKind::Grok => (44.0, 0.90, 0.47, 0.55),
-        ProviderKind::Qoder => (82.0, 0.60, 0.40, 0.50),
-        ProviderKind::Antigravity => (125.0, 0.50, 0.42, 0.55),
-        ProviderKind::Codex => (162.0, 0.70, 0.36, 0.45),
-        ProviderKind::Cursor => (198.0, 0.80, 0.42, 0.55),
-        ProviderKind::Glm => (228.0, 0.80, 0.58, 0.66),
-        ProviderKind::OpenCode => (262.0, 0.70, 0.60, 0.70),
-        ProviderKind::Copilot => (296.0, 0.55, 0.50, 0.64),
-        ProviderKind::CommandCode => (335.0, 0.72, 0.52, 0.64),
-        ProviderKind::Custom => (215.0, 0.16, 0.48, 0.62),
+        ProviderKind::Claude => (15.0, 0.58, 0.52, 0.64),
+        ProviderKind::Grok => (42.0, 0.62, 0.44, 0.60),
+        ProviderKind::Qoder => (82.0, 0.40, 0.38, 0.56),
+        ProviderKind::Antigravity => (125.0, 0.32, 0.40, 0.58),
+        ProviderKind::Codex => (165.0, 0.42, 0.34, 0.52),
+        ProviderKind::Cursor => (198.0, 0.48, 0.40, 0.60),
+        ProviderKind::Glm => (228.0, 0.46, 0.52, 0.68),
+        ProviderKind::OpenCode => (262.0, 0.38, 0.54, 0.70),
+        ProviderKind::Copilot => (296.0, 0.32, 0.48, 0.66),
+        ProviderKind::CommandCode => (335.0, 0.46, 0.48, 0.66),
+        ProviderKind::Custom => (40.0, 0.08, 0.46, 0.64),
         ProviderKind::Other(id) => {
             let hash = id.bytes().fold(2_166_136_261u32, |h, b| {
                 (h ^ u32::from(b)).wrapping_mul(16_777_619)
             });
-            ((hash % 360) as f32, 0.55, 0.50, 0.62)
+            ((hash % 360) as f32, 0.40, 0.48, 0.64)
         }
     }
 }
@@ -441,144 +553,6 @@ pub fn lerp(a: Hsla, b: Hsla, t: f32) -> Hsla {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fonts_prefer_variable_and_fall_back() {
-        let win11: Vec<String> = [
-            "Segoe UI",
-            "Segoe UI Variable Text",
-            "Segoe UI Variable Display",
-            "Segoe Fluent Icons",
-        ]
-        .map(String::from)
-        .to_vec();
-        let f = Fonts::pick(&win11);
-        assert_eq!(
-            (f.text, f.display, f.icons),
-            (
-                "Segoe UI Variable Text",
-                "Segoe UI Variable Display",
-                "Segoe Fluent Icons"
-            )
-        );
-        let win10: Vec<String> = ["Segoe UI", "Segoe MDL2 Assets"].map(String::from).to_vec();
-        let f = Fonts::pick(&win10);
-        assert_eq!(
-            (f.text, f.display, f.icons),
-            ("Segoe UI", "Segoe UI", "Segoe MDL2 Assets")
-        );
-    }
-
-    #[test]
-    fn both_settings_themes_are_complete() {
-        for t in [Theme::light(), Theme::dark()] {
-            for (name, surface) in [
-                ("background", t.background),
-                ("card", t.card),
-                ("popover", t.popover),
-                ("sidebar", t.sidebar),
-            ] {
-                assert_eq!(surface.a, 1.0, "{name} must be opaque");
-            }
-            assert_ne!(t.foreground, t.muted_foreground);
-            assert_ne!(t.primary, t.primary_foreground);
-            assert_ne!(t.background, t.foreground);
-            // Monochrome: the primary fill is a grey (no system accent hue).
-            assert!(t.primary.s < 0.01, "primary must be neutral");
-        }
-        assert_ne!(Theme::light().background, Theme::dark().background);
-        assert!(Theme::light().card_shadow && !Theme::dark().card_shadow);
-    }
-
-    #[test]
-    fn chart_and_heat_tokens() {
-        let l = Theme::light();
-        let d = Theme::dark();
-        assert_eq!(
-            (0..5).map(|i| hex(l.heat_color(i))).collect::<Vec<_>>(),
-            [0xebedf0, 0x9be9a8, 0x40c463, 0x30a14e, 0x216e39]
-        );
-        assert_eq!(d.heat_color(9), d.heat_4);
-        // Dark: an empty day is a step above the card, level 1 clearly above level 0.
-        assert!(luminance(d.heat_0) > luminance(d.card));
-        assert!(contrast(d.heat_1, d.heat_0) > 1.4);
-        for t in [l, d] {
-            for i in 0..5 {
-                assert_eq!(t.heat_color(i as u8).a, 1.0);
-            }
-            assert!(t.heat_border.a > 0.0 && t.heat_border.a < 0.1);
-            assert!(t.chart_others.s < 0.01, "Others is a neutral grey");
-        }
-    }
-
-    #[test]
-    fn provider_colours_are_stable_and_distinct() {
-        let (l, d) = (Theme::light(), Theme::dark());
-        let all = ProviderKind::CANONICAL_ORDER;
-        for p in all {
-            // Same hue in both themes.
-            let (a, b) = (l.provider_color(p), d.provider_color(p));
-            assert!((a.h - b.h).abs() < 1e-4, "{p:?}");
-            assert_eq!(l.model_color(p, 0), a);
-        }
-        // Every pair of (saturated) providers is at least 25 degrees apart; Custom is a slate.
-        let hued: Vec<&ProviderKind> = all.iter().filter(|p| **p != ProviderKind::Custom).collect();
-        for (i, p) in hued.iter().enumerate() {
-            for q in &hued[i + 1..] {
-                let (a, b) = (d.provider_color(p).h * 360.0, d.provider_color(q).h * 360.0);
-                let gap = (a - b).abs().min(360.0 - (a - b).abs());
-                assert!(gap >= 25.0, "{p:?} vs {q:?}: {gap}");
-            }
-        }
-        // Claude is warm (coral), Codex green / teal.
-        let claude = d.provider_color(&ProviderKind::Claude).h * 360.0;
-        let codex = d.provider_color(&ProviderKind::Codex).h * 360.0;
-        assert!((5.0..30.0).contains(&claude) && (140.0..180.0).contains(&codex));
-        // Model shades stay in the provider's hue family and differ from each other.
-        let base = d.provider_color(&ProviderKind::Claude);
-        let shades: Vec<Hsla> = (0..5)
-            .map(|r| d.model_color(&ProviderKind::Claude, r))
-            .collect();
-        for (i, s) in shades.iter().enumerate() {
-            assert!((s.h - base.h).abs() * 360.0 <= 15.0);
-            assert!(shades[..i].iter().all(|o| o != s));
-        }
-        let other = ProviderKind::Other("acme".into());
-        assert_eq!(d.provider_color(&other), d.provider_color(&other));
-    }
-
-    #[test]
-    fn shadcn_neutral_values() {
-        let hex = |h: Hsla| {
-            let r: Rgba = h.into();
-            let b = |v: f32| (v * 255.0).round() as u32;
-            (b(r.r) << 16) | (b(r.g) << 8) | b(r.b)
-        };
-        let l = Theme::light();
-        assert_eq!(
-            (
-                hex(l.background),
-                hex(l.foreground),
-                hex(l.primary),
-                hex(l.border)
-            ),
-            (0xffffff, 0x0a0a0a, 0x171717, 0xe5e5e5)
-        );
-        let d = Theme::dark();
-        assert_eq!(
-            (hex(d.background), hex(d.card), hex(d.primary), hex(d.muted)),
-            (0x0a0a0a, 0x171717, 0xe5e5e5, 0x262626)
-        );
-    }
-
-    #[test]
-    fn system_mode_follows_the_os() {
-        assert!(is_dark(ThemeMode::System, WindowAppearance::Dark));
-        assert!(!is_dark(ThemeMode::System, WindowAppearance::Light));
-        assert!(is_dark(ThemeMode::Dark, WindowAppearance::Light));
-        assert!(!is_dark(ThemeMode::Light, WindowAppearance::Dark));
-        assert!(Theme::resolve(ThemeMode::Dark, WindowAppearance::Light).dark);
-    }
-
     fn hex(h: Hsla) -> u32 {
         let r: Rgba = h.into();
         let b = |v: f32| (v * 255.0).round() as u32;
@@ -603,43 +577,282 @@ mod tests {
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
+    /// A translucent token flattened on the surface it is drawn on.
+    fn on(fg: Hsla, bg: Hsla) -> Hsla {
+        let mut fg = fg;
+        let a = fg.a;
+        fg.a = 1.0;
+        lerp(bg, fg, a)
+    }
+
     #[test]
-    fn notch_tokens() {
+    fn fonts_prefer_the_bundled_inter_and_fall_back() {
+        let with_inter: Vec<String> = ["Segoe UI", "Inter Variable Text", "Segoe Fluent Icons"]
+            .map(String::from)
+            .to_vec();
+        let f = Fonts::pick(&with_inter);
+        assert_eq!(
+            (f.text, f.icons),
+            ("Inter Variable Text", "Segoe Fluent Icons")
+        );
+        let win10: Vec<String> = ["Segoe UI", "Segoe MDL2 Assets"].map(String::from).to_vec();
+        let f = Fonts::pick(&win10);
+        assert_eq!((f.text, f.icons), ("Segoe UI", "Segoe MDL2 Assets"));
+        assert_eq!(Fonts::pick(&[]).text, "Segoe UI");
+    }
+
+    #[test]
+    fn palette_values() {
         let d = Theme::dark();
         assert_eq!(
-            (hex(d.pill), hex(d.track), hex(d.hole), hex(d.edge)),
-            (0x000000, 0x2a2a2a, 0x000000, 0x2e2e2e)
+            (
+                hex(d.background),
+                hex(d.sidebar),
+                hex(d.card),
+                hex(d.popover),
+                hex(d.foreground),
+                hex(d.muted_foreground),
+                hex(d.primary),
+                hex(d.primary_foreground),
+            ),
+            (0x000000, 0x000000, 0x111111, 0x111111, 0xF5F5F5, 0xA1A1A1, 0x346BF1, 0xFFFFFF)
         );
         assert_eq!(
-            (hex(d.ample), hex(d.watch), hex(d.crit)),
-            (0x00ff88, 0xf2ff00, 0xff3f00)
+            (hex(d.success), hex(d.warning), hex(d.critical), hex(d.info)),
+            (0x00D492, 0xFFB900, 0xFF6467, 0x51A2FF)
         );
+        assert!((d.border.a - 0.08).abs() < 1e-3 && (d.input.a - 0.11).abs() < 1e-3);
         let l = Theme::light();
-        assert_eq!((hex(l.watch), hex(l.hole)), (0xd17c00, hex(l.pill)));
-        // light track: ~8 % black, a faint grey rather than a grey button
-        assert!((l.track.a - 0x14 as f32 / 255.0).abs() < 1e-3);
+        assert_eq!(
+            (
+                hex(l.background),
+                hex(l.sidebar),
+                hex(l.card),
+                hex(l.border),
+                hex(l.input),
+                hex(l.foreground),
+                hex(l.muted_foreground),
+                hex(l.primary),
+            ),
+            (0xFCFCFC, 0xFAFAFA, 0xFFFFFF, 0xE4E4E7, 0xD4D4D8, 0x18181B, 0x71717B, 0x1B4ED8)
+        );
+        assert_eq!(
+            (hex(l.success), hex(l.warning), hex(l.critical)),
+            (0x007A55, 0xBB4D00, 0xC10007)
+        );
         for t in [d, l] {
-            assert_eq!(t.hole, t.pill, "the glyph sits on the plain pill");
+            assert_eq!(t.ring, t.primary, "focus is drawn in the primary");
+            assert!((t.popover_border.a - 0.10).abs() < 1e-3);
         }
     }
 
     #[test]
-    fn grade_colours_read_on_their_pill() {
-        // Graphical objects: at least 3:1 against the surface they sit on.
-        let l = Theme::light();
-        for (name, col) in [("ample", l.ample), ("watch", l.watch), ("crit", l.crit)] {
-            for surface in [c(0xffffff), l.pill] {
-                let k = contrast(col, surface);
-                assert!(k >= 2.9, "light {name} {k:.2}:1");
+    fn both_settings_themes_are_complete() {
+        for t in [Theme::light(), Theme::dark()] {
+            for (name, surface) in [
+                ("background", t.background),
+                ("card", t.card),
+                ("popover", t.popover),
+                ("sidebar", t.sidebar),
+                ("notch_card", t.notch_card),
+            ] {
+                assert_eq!(surface.a, 1.0, "{name} must be opaque");
+            }
+            assert_ne!(t.foreground, t.muted_foreground);
+            assert_ne!(t.primary, t.primary_foreground);
+            // The primary is blue, and kept apart from every status colour.
+            let blue = t.primary.h * 360.0;
+            assert!((215.0..235.0).contains(&blue), "primary hue {blue}");
+            for status in [t.success, t.warning, t.critical] {
+                assert_ne!(hex(status), hex(t.primary));
             }
         }
-        let d = Theme::dark();
-        for c in [d.ample, d.watch, d.crit] {
-            assert!(contrast(c, d.pill) >= 4.5);
-            // the arc stands out from its track
-            assert!(contrast(c, d.track) >= 3.0);
+    }
+
+    #[test]
+    fn text_passes_contrast_on_every_surface() {
+        for t in [Theme::dark(), Theme::light()] {
+            for surface in [t.background, t.sidebar, t.card] {
+                for (name, text) in [
+                    ("foreground", t.foreground),
+                    ("secondary", t.secondary_foreground),
+                    ("muted", t.muted_foreground),
+                    ("info", t.info),
+                    ("success", t.success),
+                    ("warning", t.warning),
+                    ("critical", t.critical),
+                    ("destructive", t.destructive),
+                ] {
+                    let k = contrast(text, surface);
+                    assert!(k >= 4.5, "{name} on {:06x}: {k:.2}", hex(surface));
+                }
+                // Focus ring and primary fills: 3:1 as non-text.
+                assert!(contrast(t.ring, surface) >= 3.0);
+            }
+            assert!(contrast(t.primary_foreground, t.primary) >= 4.5);
+            assert!(contrast(t.primary_foreground, t.primary_hover) >= 4.5);
+            assert!(contrast(t.primary_foreground, t.destructive_fill) >= 4.5);
         }
-        assert!(contrast(d.track, d.pill) < 1.6, "dark track stays faint");
+    }
+
+    /// The update button is Apple's blue in both themes, white text fully opaque on it: 4.5:1
+    /// at rest, pressed and under the progress fill; the hover shade is Apple's own and gives
+    /// 4.3:1, kept on purpose (asserted so a change is seen).
+    #[test]
+    fn update_button_blue_keeps_white_text_readable() {
+        let (d, l) = (Theme::dark(), Theme::light());
+        let white = gpui::white();
+        for t in [d, l] {
+            assert_eq!(
+                (
+                    hex(t.update_button),
+                    hex(t.update_button_hover),
+                    hex(t.update_button_active),
+                    hex(t.update_button_progress)
+                ),
+                (0x0071E3, 0x0077ED, 0x006EDB, 0x0062C4)
+            );
+            for (name, fill) in [
+                ("rest", t.update_button),
+                ("pressed", t.update_button_active),
+                ("progress", t.update_button_progress),
+            ] {
+                let k = contrast(white, fill);
+                assert!(k >= 4.5, "{name}: {k:.2}");
+            }
+            let hover = contrast(white, t.update_button_hover);
+            assert!((4.3..4.5).contains(&hover), "hover: {hover:.2}");
+            // Seen as a button on the sidebar (3:1 non-text in light, the dark sidebar is black).
+            assert!(contrast(t.update_button, t.sidebar) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn chart_and_heat_tokens() {
+        for t in [Theme::light(), Theme::dark()] {
+            for i in 0..5 {
+                assert_eq!(t.heat_color(i as u8).a, 1.0);
+            }
+            assert_eq!(t.heat_color(9), t.heat_4);
+            // One blue ramp: the top level is the primary, each level stronger.
+            assert_eq!(hex(t.heat_4), hex(t.primary));
+            let steps: Vec<f32> = (0..5).map(|i| contrast(t.heat_color(i), t.card)).collect();
+            assert!(steps.windows(2).all(|w| w[1] > w[0]), "{steps:?}");
+            // An empty day still reads as a cell; level 1 clearly above level 0.
+            assert_ne!(hex(t.heat_0), hex(t.card));
+            assert!(contrast(t.heat_1, t.heat_0) > 1.3);
+            assert!(t.heat_border.a > 0.0 && t.heat_border.a < 0.1);
+            assert!(t.chart_others.s < 0.1, "Others is a neutral grey");
+        }
+    }
+
+    #[test]
+    fn provider_colours_are_stable_and_distinct() {
+        let (l, d) = (Theme::light(), Theme::dark());
+        let all = ProviderKind::CANONICAL_ORDER;
+        for p in all {
+            // Same hue in both themes.
+            let (a, b) = (l.provider_color(p), d.provider_color(p));
+            assert!((a.h - b.h).abs() < 1e-4, "{p:?}");
+            assert_eq!(l.model_color(p, 0), a);
+            assert!(a.s <= 0.75, "{p:?}");
+            // Visible as a series on black and on white (3:1 non-text).
+            assert!(contrast(b, d.card) >= 3.0, "{p:?} dark");
+            assert!(contrast(b, d.background) >= 3.0, "{p:?} dark page");
+            assert!(contrast(a, l.card) >= 3.0, "{p:?} light");
+        }
+        // Every pair of hued providers is at least 25 degrees apart; Custom is a grey.
+        let hued: Vec<&ProviderKind> = all.iter().filter(|p| **p != ProviderKind::Custom).collect();
+        for (i, p) in hued.iter().enumerate() {
+            for q in &hued[i + 1..] {
+                let (a, b) = (d.provider_color(p).h * 360.0, d.provider_color(q).h * 360.0);
+                let gap = (a - b).abs().min(360.0 - (a - b).abs());
+                assert!(gap >= 25.0, "{p:?} vs {q:?}: {gap}");
+            }
+        }
+        // Claude is orange, Codex green / teal.
+        let claude = d.provider_color(&ProviderKind::Claude).h * 360.0;
+        let codex = d.provider_color(&ProviderKind::Codex).h * 360.0;
+        assert!((5.0..30.0).contains(&claude) && (140.0..180.0).contains(&codex));
+        // Model shades stay in the provider's hue family and differ from each other.
+        let base = d.provider_color(&ProviderKind::Claude);
+        let shades: Vec<Hsla> = (0..5)
+            .map(|r| d.model_color(&ProviderKind::Claude, r))
+            .collect();
+        for (i, s) in shades.iter().enumerate() {
+            assert!((s.h - base.h).abs() * 360.0 <= 15.0);
+            assert!(shades[..i].iter().all(|o| o != s));
+        }
+        let other = ProviderKind::Other("acme".into());
+        assert_eq!(d.provider_color(&other), d.provider_color(&other));
+    }
+
+    #[test]
+    fn system_mode_follows_the_os() {
+        assert!(is_dark(ThemeMode::System, WindowAppearance::Dark));
+        assert!(!is_dark(ThemeMode::System, WindowAppearance::Light));
+        assert!(is_dark(ThemeMode::Dark, WindowAppearance::Light));
+        assert!(!is_dark(ThemeMode::Light, WindowAppearance::Dark));
+        assert!(Theme::resolve(ThemeMode::Dark, WindowAppearance::Light).dark);
+    }
+
+    #[test]
+    fn notch_tokens() {
+        let d = Theme::dark();
+        assert_eq!(
+            (hex(d.pill), hex(d.hole), hex(d.notch_card)),
+            (0x000000, 0x000000, 0x111111)
+        );
+        assert_eq!(
+            (hex(d.ample), hex(d.watch), hex(d.crit)),
+            (0x00BC7D, 0xFE9A00, 0xFB2C36)
+        );
+        let l = Theme::light();
+        assert_eq!(
+            (hex(l.pill), hex(l.notch_card), hex(l.edge)),
+            (0xFFFFFF, 0xFFFFFF, 0xE4E4E7)
+        );
+        assert_eq!(
+            (hex(l.ample), hex(l.watch), hex(l.crit)),
+            (0x009966, 0xE17100, 0xE7000B)
+        );
+        for t in [d, l] {
+            assert_eq!(t.hole, t.pill, "the glyph sits on the plain pill");
+            assert_eq!(t.pill, if t.dark { t.background } else { t.card });
+            assert!(contrast(t.ink, t.pill) >= 7.0);
+            assert!(contrast(t.ink_dim, t.pill) >= 4.5);
+            assert!(contrast(t.ink_dim, t.notch_card) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn grade_fills_read_as_meters() {
+        for t in [Theme::dark(), Theme::light()] {
+            for (name, col) in [("ample", t.ample), ("watch", t.watch), ("crit", t.crit)] {
+                // The arc / meter against the surfaces it is drawn on (non-text, 3:1).
+                for surface in [t.pill, t.notch_card, t.card] {
+                    let k = contrast(col, surface);
+                    assert!(k >= 3.0, "{name} on {:06x}: {k:.2}:1", hex(surface));
+                }
+            }
+            // The track is visible on the pill, yet stays a quiet groove.
+            let k = contrast(t.track, t.pill);
+            assert!((1.1..1.9).contains(&k), "track {k:.2}:1");
+            assert!(contrast(t.rest_edge, t.pill) > contrast(t.edge, t.pill));
+        }
+    }
+
+    #[test]
+    fn hairlines_are_quiet_and_controls_are_findable() {
+        for t in [Theme::dark(), Theme::light()] {
+            let hair = contrast(on(t.border, t.card), t.card);
+            let control = contrast(on(t.input, t.card), t.card);
+            assert!(hair > 1.15 && hair < 1.6, "hairline {hair:.2}");
+            assert!(
+                control > hair,
+                "a control border is stronger than a hairline"
+            );
+        }
     }
 
     #[test]

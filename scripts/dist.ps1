@@ -7,8 +7,8 @@
   package is built the same way everywhere. It does not build: run
   `cargo build --release -p codenotch -p codenotch-hook` first.
 
-  The folder holds codenotch.exe, codenotch-hook.exe, LICENSE, README.md and the provider-mark
-  NOTICE.md. The zip contains the CodeNotch-<version> folder itself. Entries are added one by
+  The folder holds codenotch.exe, codenotch-hook.exe, LICENSE, README.md, THIRD_PARTY_NOTICES.md
+  and the provider-mark NOTICE.md. The zip contains the CodeNotch-<version> folder itself. Entries are added one by
   one with a `/` separator: in PowerShell 5.1 both Compress-Archive and
   ZipFile.CreateFromDirectory write `\`, which the zip format does not allow and some unzip
   tools turn into odd file names.
@@ -52,7 +52,7 @@ if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
 if (Test-Path -LiteralPath $z) { Remove-Item -LiteralPath $z -Force }
 New-Item -ItemType Directory -Path $d | Out-Null
 
-Copy-Item -LiteralPath ($exes + @('LICENSE', 'README.md')) -Destination $d
+Copy-Item -LiteralPath ($exes + @('LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md')) -Destination $d
 $notice = 'crates\ui-notch\assets\glyphs\NOTICE.md'
 if (Test-Path -LiteralPath $notice) {
     Copy-Item -LiteralPath $notice -Destination (Join-Path $d 'NOTICE.md')

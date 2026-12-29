@@ -5,15 +5,29 @@
 //! [`Updater`]'s methods only post a message.
 //!
 //! Modes ([`UpdateMode`]):
-//! * `notify` — check at start (after `first_check`) and every `every`; a newer version is
-//!   reported as `Available`; [`Updater::install`] (the toast's button) downloads, installs and
-//!   restarts.
+//! * `notify` — check at start (after `first_check`, at once by default) and every `every`; a
+//!   newer version is reported as `Available` (the settings window shows its Update button);
+//!   [`Updater::install`] (that button) downloads, installs and restarts.
 //! * `auto` — same checks; a newer version is downloaded in the background and installed when
 //!   the app is idle ([`Updater::idle`]), or at the next start.
 //! * `off` — no automatic check; [`Updater::check`] still works.
 //!
+//! An automatic check that fails (no network yet at logon, a server error) is retried sooner
+//! than `every` ([`Backoff`]): 15 s, 1 min, 5 min, then every 30 min until one succeeds. It
+//! stays silent (no toast) and only the first failure of a run is logged as a warning.
+//!
 //! A version below the manifest's `min_version` is *forced*: downloaded and installed at once,
 //! whatever the mode.
+//!
+//! *Check only* ([`UpdaterSetup::check_only`], the hot-reload dev session): checks run as in
+//! any mode, nothing is ever installed. The session runs from a copy of the exes that
+//! [`swap::is_dev_build`] does not recognise, so an install would replace that copy; it also
+//! leaves the `<data dir>\updates` folder alone (no pending marker taken or written, no
+//! cleanup, no staged package picked up or left). A forced offer is reported as a plain one and
+//! nothing downloads on its own. An install the user asks for is a *dry run*: the real
+//! download and checks (size, SHA-256, package) with live progress, into a throw-away folder
+//! under [`UpdaterSetup::dry_run_dir`] deleted at once, then [`UpdateState::DevDownloaded`];
+//! no file replaced, no relaunch. A failure is reported as for a real install.
 
 use super::manifest::{self, Offer, Outcome};
 use super::stage::{self, Pending, Staged};
@@ -34,14 +48,14 @@ pub type Relaunch = Arc<dyn Fn(&Path, &[String]) -> std::io::Result<()> + Send +
 /// What the updater tells its owner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
-    /// New state; `last_check` = time of the last completed check.
+    /// New state; `last_check` = time of the last completed check. `version`: the newer
+    /// version on offer (or downloaded), kept while a re-check runs and after a failed check or
+    /// install, which `state` alone forgets; `None` once up to date. Sent when either changes.
     State {
         state: UpdateState,
         last_check: Option<i64>,
+        version: Option<String>,
     },
-    /// An automatic check found a version not reported before (the owner may show a Windows
-    /// notification). Not sent for forced updates (they install at once).
-    NewVersion { version: String },
     /// The new version was started: quit this process now.
     Restart,
 }
@@ -64,6 +78,12 @@ pub struct UpdaterSetup {
     pub allow_file: bool,
     /// Install even from a cargo `target\` folder (`CODENOTCH_UPDATE_ALLOW_DEV=1`).
     pub allow_dev: bool,
+    /// Check, never install; an asked install is a dry run (hot reload; see the module docs).
+    /// Wins over `allow_dev`.
+    pub check_only: bool,
+    /// Where a check-only dry run makes its throw-away download folder (the system temp
+    /// folder).
+    pub dry_run_dir: PathBuf,
     /// First automatic check after start (`None` = never automatic).
     pub first_check: Option<Duration>,
     /// Period of the automatic checks.
@@ -74,6 +94,38 @@ pub struct UpdaterSetup {
     pub args: Vec<String>,
     /// Retries of the file swap.
     pub retry: Retry,
+    /// Retry delays after failed automatic checks.
+    pub backoff: Backoff,
+}
+
+/// When to retry after failed automatic checks: `steps[n - 1]` after the `n`-th consecutive
+/// failure, then `then`; never later than the normal period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    pub steps: &'static [Duration],
+    pub then: Duration,
+}
+
+impl Backoff {
+    /// 15 s, 1 min, 5 min, then every 30 min.
+    pub const DEFAULT: Backoff = Backoff {
+        steps: &[
+            Duration::from_secs(15),
+            Duration::from_secs(60),
+            Duration::from_secs(5 * 60),
+        ],
+        then: Duration::from_secs(30 * 60),
+    };
+
+    /// Delay before the next automatic check after `failures` consecutive failed ones
+    /// (`0` = the last one succeeded: `every`). Never more than `every`.
+    pub fn delay(&self, failures: u32, every: Duration) -> Duration {
+        let delay = match failures {
+            0 => every,
+            n => self.steps.get(n as usize - 1).copied().unwrap_or(self.then),
+        };
+        delay.min(every)
+    }
 }
 
 enum In {
@@ -160,6 +212,8 @@ struct Worker {
     report: Box<dyn Fn(Report) + Send>,
     state: UpdateState,
     last_check: Option<i64>,
+    /// `Report::State::version` last sent.
+    reported_version: Option<String>,
     offer: Option<Offer>,
     staged: Option<Staged>,
     idle: bool,
@@ -167,9 +221,9 @@ struct Worker {
     install_wanted: bool,
     /// Version whose install did not take effect: never installed automatically again.
     bad_version: Option<String>,
-    /// Versions already reported by `NewVersion`.
-    announced: Vec<String>,
     next_check: Option<Instant>,
+    /// Consecutive failed automatic checks (`next_check` then follows [`Backoff`]).
+    failures: u32,
     /// Leftover `.old` files to delete again later.
     cleanup_retry: Option<(Instant, u32)>,
     /// Restart requested: ignore everything else.
@@ -183,13 +237,14 @@ impl Worker {
             report,
             state: UpdateState::Idle,
             last_check: None,
+            reported_version: None,
             offer: None,
             staged: None,
             idle: false,
             install_wanted: false,
             bad_version: None,
-            announced: Vec::new(),
             next_check: None,
+            failures: 0,
             cleanup_retry: None,
             done: false,
         }
@@ -209,12 +264,29 @@ impl Worker {
         self.s.exe.as_ref()?.parent().map(Path::to_path_buf)
     }
 
+    /// The newer version on offer or downloaded (`Report::State::version`). `None` once a check
+    /// found nothing newer, whatever is still on disk.
+    fn offered_version(&self, state: &UpdateState) -> Option<String> {
+        if matches!(state, UpdateState::UpToDate { .. }) {
+            return None;
+        }
+        self.offer
+            .as_ref()
+            .map(|o| o.version.clone())
+            .or_else(|| self.staged.as_ref().map(|s| s.version.clone()))
+    }
+
+    /// Report `state` when it, or the version on offer, changed (a version can appear or go
+    /// with an equal state: a staged package found at start, an offer dropped).
     fn set(&mut self, state: UpdateState) {
-        if state != self.state {
+        let version = self.offered_version(&state);
+        if state != self.state || version != self.reported_version {
             self.state = state.clone();
+            self.reported_version = version.clone();
             (self.report)(Report::State {
                 state,
                 last_check: self.last_check,
+                version,
             });
         }
     }
@@ -264,6 +336,14 @@ impl Worker {
 
     /// Start-up: outcome of the last install, leftovers, a package staged earlier.
     fn start(&mut self) {
+        if self.s.check_only {
+            // Read-only on disk: the pending marker, the leftovers and the staged packages
+            // belong to the installed app, which may share the data folder.
+            if self.s.mode != UpdateMode::Off {
+                self.next_check = self.s.first_check.map(|d| Instant::now() + d);
+            }
+            return;
+        }
         let work = self.s.work_dir.clone();
         if let Some(Pending { from, to }) = stage::take_pending(&work) {
             let took = Version::parse(&self.s.current) == Version::parse(&to);
@@ -293,11 +373,13 @@ impl Worker {
         stage::cleanup(&work, staged.as_ref().map(|s| s.version.as_str()));
         if let Some(staged) = staged {
             log::info!("update: {} was downloaded earlier", staged.version);
+            let version = staged.version.clone();
+            // Staged first: the report carries its version.
+            self.staged = Some(staged);
             self.set(UpdateState::Ready {
-                version: staged.version.clone(),
+                version,
                 forced: false,
             });
-            self.staged = Some(staged);
         }
         if self.s.mode != UpdateMode::Off {
             self.next_check = self.s.first_check.map(|d| Instant::now() + d);
@@ -325,7 +407,9 @@ impl Worker {
         self.s.manifest_url = url;
         if mode == UpdateMode::Off {
             self.next_check = None;
+            self.failures = 0;
         } else if was == UpdateMode::Off || self.next_check.is_none() {
+            // Leaving off: check after the start delay (at once by default).
             let delay = self.s.first_check.unwrap_or(self.s.every);
             self.next_check = Some(Instant::now() + delay);
         }
@@ -348,6 +432,7 @@ impl Worker {
             .and_then(|m| manifest::evaluate(&m, &self.s.current));
         let now = (self.s.clock)();
         self.last_check = Some(now);
+        self.reschedule(manual, result.is_ok());
         match result {
             Ok(Outcome::UpToDate) => {
                 self.offer = None;
@@ -356,18 +441,21 @@ impl Worker {
                     manual,
                 });
             }
-            Ok(Outcome::Available(offer)) => {
+            Ok(Outcome::Available(mut offer)) => {
+                if self.s.check_only && offer.forced {
+                    // Never installed here: reported as a plain offer, or the UI would show a
+                    // "required update" that never comes.
+                    log::info!(
+                        "update: {} is required, not installed (checks only)",
+                        offer.version
+                    );
+                    offer.forced = false;
+                }
                 log::info!(
                     "update: {} is available{}",
                     offer.version,
                     if offer.forced { " (required)" } else { "" }
                 );
-                if !manual && !offer.forced && !self.announced.contains(&offer.version) {
-                    self.announced.push(offer.version.clone());
-                    (self.report)(Report::NewVersion {
-                        version: offer.version.clone(),
-                    });
-                }
                 // A package already downloaded for it: say so instead of "available".
                 let state = if self
                     .staged
@@ -393,9 +481,37 @@ impl Worker {
                 self.proceed();
             }
             Err(message) => {
-                log::warn!("update check failed: {message}");
+                // Retries of a failing automatic check (no network yet) stay out of the log
+                // after the first one.
+                if manual || self.failures <= 1 {
+                    log::warn!("update check failed: {message}");
+                } else {
+                    log::debug!("update check failed again ({}): {message}", self.failures);
+                }
                 self.set(UpdateState::Failed { message, manual });
             }
+        }
+    }
+
+    /// Next automatic check after a check: a failed automatic one is retried sooner
+    /// ([`Backoff`]); a successful one (manual too) goes back to `every`. A failed manual check
+    /// leaves the schedule alone.
+    fn reschedule(&mut self, manual: bool, ok: bool) {
+        if ok {
+            if self.failures > 0 {
+                log::debug!(
+                    "update check succeeded after {} failed attempts",
+                    self.failures
+                );
+                self.failures = 0;
+                if self.next_check.is_some() {
+                    self.next_check = Some(Instant::now() + self.s.every);
+                }
+            }
+        } else if !manual && self.s.mode != UpdateMode::Off {
+            self.failures = self.failures.saturating_add(1);
+            let delay = self.s.backoff.delay(self.failures, self.s.every);
+            self.next_check = Some(Instant::now() + delay);
         }
     }
 
@@ -426,6 +542,14 @@ impl Worker {
     /// Download and/or install when the mode, the user or a forced update asks for it.
     fn proceed(&mut self) {
         if self.done {
+            return;
+        }
+        if self.s.check_only {
+            // Nothing is staged in this mode (see `start`), so nothing can be installed either:
+            // an asked install only rehearses the download.
+            if self.install_wanted {
+                self.dry_run();
+            }
             return;
         }
         if let Some(offer) = self.offer.clone() {
@@ -474,6 +598,63 @@ impl Worker {
     }
 
     fn download(&mut self, offer: &Offer) {
+        let work = self.s.work_dir.clone();
+        match self.fetch(offer, &work) {
+            Ok(staged) => {
+                log::info!("update: {} downloaded and verified", staged.version);
+                stage::cleanup(&work, Some(&staged.version));
+                self.staged = Some(staged);
+            }
+            Err(message) => {
+                let manual = self.install_wanted;
+                self.fail(&message, manual);
+            }
+        }
+    }
+
+    /// Check only: the install the user asked for, rehearsed. The same download and checks as
+    /// [`Self::download`], into a fresh folder under `dry_run_dir` that is deleted right after,
+    /// whatever the outcome; then `DevDownloaded`, or the failure (`manual`: the user asked).
+    fn dry_run(&mut self) {
+        self.install_wanted = false;
+        let Some(offer) = self.offer.clone() else {
+            return;
+        };
+        let scratch = self
+            .s
+            .dry_run_dir
+            .join(format!("codenotch-update-dry-run-{}", unique_suffix()));
+        log::info!(
+            "update: downloading {} to check it, nothing will be installed (hot reload)",
+            offer.version
+        );
+        let result = self.fetch(&offer, &scratch);
+        if let Err(err) = std::fs::remove_dir_all(&scratch) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "update: cannot delete the dry-run folder {}: {}",
+                    scratch.display(),
+                    err.kind()
+                );
+            }
+        }
+        match result {
+            Ok(staged) => {
+                log::info!(
+                    "update: {} downloaded and verified, not installed (hot reload)",
+                    staged.version
+                );
+                self.set(UpdateState::DevDownloaded {
+                    version: staged.version,
+                });
+            }
+            Err(message) => self.fail(&message, true),
+        }
+    }
+
+    /// Download `offer`'s package into `work` and verify it ([`stage::stage_offer`]), reporting
+    /// `Downloading` with its progress.
+    fn fetch(&mut self, offer: &Offer, work: &Path) -> Result<Staged, String> {
         let version = offer.version.clone();
         let forced = offer.forced;
         self.set(UpdateState::Downloading {
@@ -482,7 +663,6 @@ impl Worker {
             forced,
         });
         let http = self.s.http.clone();
-        let work = self.s.work_dir.clone();
         let allow_file = self.s.allow_file;
         let size = offer.asset.size.max(1);
         let mut last_pct = 0u8;
@@ -502,10 +682,11 @@ impl Worker {
                             forced,
                         },
                         last_check,
+                        version: Some(version.clone()),
                     });
                 }
             };
-            stage::stage_offer(&*http, offer, &work, allow_file, &mut progress)
+            stage::stage_offer(&*http, offer, work, allow_file, &mut progress)
         };
         if let Some(pct) = updates.last() {
             self.state = UpdateState::Downloading {
@@ -513,18 +694,9 @@ impl Worker {
                 progress: *pct,
                 forced,
             };
+            self.reported_version = Some(version);
         }
-        match result {
-            Ok(staged) => {
-                log::info!("update: {} downloaded and verified", staged.version);
-                stage::cleanup(&work, Some(&staged.version));
-                self.staged = Some(staged);
-            }
-            Err(message) => {
-                let manual = self.install_wanted;
-                self.fail(&message, manual);
-            }
-        }
+        result
     }
 
     fn install(&mut self, staged: &Staged, forced: bool) {
@@ -595,6 +767,8 @@ mod tests {
     struct Rig {
         _tmp: tempfile::TempDir,
         install: PathBuf,
+        /// `dry_run_dir`.
+        scratch: PathBuf,
         work: PathBuf,
         launched: Launched,
         rx: mpsc::Receiver<Report>,
@@ -622,6 +796,18 @@ mod tests {
     }
 
     fn rig(mode: UpdateMode, body: &str, relaunch_ok: bool, exe_dir: &str) -> Rig {
+        rig_with(mode, body, relaunch_ok, exe_dir, false, false)
+    }
+
+    /// [`rig`] with `check_only` and `allow_dev` set.
+    fn rig_with(
+        mode: UpdateMode,
+        body: &str,
+        relaunch_ok: bool,
+        exe_dir: &str,
+        check_only: bool,
+        allow_dev: bool,
+    ) -> Rig {
         let (tmp, install, work) = dirs(exe_dir);
         let http = FakeHttp::new()
             .on(MANIFEST, 200, body)
@@ -648,21 +834,26 @@ mod tests {
                 manifest_url: MANIFEST.into(),
                 url_override: None,
                 allow_file: false,
-                allow_dev: false,
+                allow_dev,
+                check_only,
+                dry_run_dir: tmp.path().join("scratch"),
                 first_check: None,
                 every: Duration::from_secs(3600),
                 clock: Arc::new(|| 1_800_000_000),
                 relaunch,
                 args: vec!["--silent".into(), "--wait-pid=1".into()],
                 retry: Retry::NONE,
+                backoff: Backoff::DEFAULT,
             },
             Box::new(move |r| {
                 let _ = tx.lock().unwrap().send(r);
             }),
         );
+        let scratch = tmp.path().join("scratch");
         Rig {
             _tmp: tmp,
             install,
+            scratch,
             work,
             launched,
             rx,
@@ -761,10 +952,6 @@ mod tests {
         assert!(seen
             .iter()
             .any(|x| matches!(state(x), Some(UpdateState::Available { forced: true, .. }))));
-        assert!(
-            !seen.iter().any(|x| matches!(x, Report::NewVersion { .. })),
-            "no notification for a forced update"
-        );
         assert_eq!(
             std::fs::read(r.install.join(APP_EXE)).unwrap(),
             b"MZ new app"
@@ -780,7 +967,7 @@ mod tests {
         });
         assert!(seen
             .iter()
-            .any(|x| matches!(x, Report::NewVersion { version } if version == "1.1.0")));
+            .any(|x| matches!(state(x), Some(UpdateState::Available { version, .. }) if version == "1.1.0")));
         assert!(r.launched.lock().unwrap().is_empty(), "not idle yet");
         r.updater.idle(true);
         until(&r.rx, |x| *x == Report::Restart);
@@ -859,7 +1046,8 @@ mod tests {
                     checked_at: 1_800_000_000,
                     manual: true
                 },
-                last_check: Some(1_800_000_000)
+                last_check: Some(1_800_000_000),
+                version: None,
             }
         ));
         let r = rig(UpdateMode::Notify, "garbage", true, "CodeNotch");
@@ -909,6 +1097,8 @@ mod tests {
                 url_override: None,
                 allow_file: false,
                 allow_dev: false,
+                check_only: false,
+                dry_run_dir: std::env::temp_dir(),
                 first_check: None,
                 every: Duration::from_secs(3600),
                 clock: Arc::new(|| 0),
@@ -918,6 +1108,7 @@ mod tests {
                 }),
                 args: Vec::new(),
                 retry: Retry::NONE,
+                backoff: Backoff::DEFAULT,
             },
             Box::new(move |x| {
                 let _ = tx.lock().unwrap().send(x);
@@ -960,6 +1151,8 @@ mod tests {
                 url_override: None,
                 allow_file: false,
                 allow_dev: false,
+                check_only: false,
+                dry_run_dir: std::env::temp_dir(),
                 first_check: Some(Duration::from_millis(10)),
                 every: Duration::from_secs(3600),
                 clock: Arc::new(|| 0),
@@ -968,6 +1161,7 @@ mod tests {
                 }),
                 args: Vec::new(),
                 retry: Retry::NONE,
+                backoff: Backoff::DEFAULT,
             },
             Box::new(move |x| {
                 let _ = tx.lock().unwrap().send(x);
@@ -986,6 +1180,443 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         assert!(!stage::version_dir(&work, "1.1.0").exists());
+    }
+
+    fn version(r: &Report) -> Option<&str> {
+        match r {
+            Report::State { version, .. } => version.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn check_only_reports_a_manual_check_and_keeps_the_version_through_a_recheck() {
+        let r = rig_with(
+            UpdateMode::Notify,
+            &manifest("1.0.0"),
+            true,
+            "CodeNotch",
+            true,
+            false,
+        );
+        r.updater.check(true);
+        let seen = until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { .. }))
+        });
+        let last = seen.last().unwrap();
+        assert!(matches!(
+            state(last),
+            Some(UpdateState::Available { version, forced: false, manual: true, .. }) if version == "1.1.0"
+        ));
+        assert_eq!(version(last), Some("1.1.0"));
+        assert_eq!(
+            version(&seen[0]),
+            None,
+            "nothing on offer before the first check"
+        );
+        // A re-check forgets the version in its state, not in the report.
+        r.updater.check(false);
+        let seen = until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { manual: false, .. }))
+        });
+        assert!(matches!(
+            state(&seen[0]),
+            Some(UpdateState::Checking { manual: false })
+        ));
+        assert_eq!(version(&seen[0]), Some("1.1.0"));
+    }
+
+    #[test]
+    fn check_only_never_downloads_a_forced_update_even_when_dev_installs_are_allowed() {
+        // Auto mode and `CODENOTCH_UPDATE_ALLOW_DEV=1`: check only still wins.
+        let r = rig_with(
+            UpdateMode::Auto,
+            &manifest("1.0.1"),
+            true,
+            "CodeNotch",
+            true,
+            true,
+        );
+        r.updater.check(false);
+        let seen = until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { .. }))
+        });
+        assert!(
+            matches!(
+                state(seen.last().unwrap()),
+                Some(UpdateState::Available { forced: false, .. })
+            ),
+            "reported as a plain offer: {seen:#?}"
+        );
+        r.updater.idle(true);
+        std::thread::sleep(Duration::from_millis(300));
+        let later: Vec<Report> = r.rx.try_iter().collect();
+        assert!(
+            !later
+                .iter()
+                .any(|x| matches!(state(x), Some(UpdateState::Downloading { .. }))),
+            "{later:#?}"
+        );
+        assert!(r.launched.lock().unwrap().is_empty());
+        assert!(
+            !stage::version_dir(&r.work, "1.1.0").exists(),
+            "nothing downloaded"
+        );
+        assert_eq!(
+            std::fs::read(r.install.join(APP_EXE)).unwrap(),
+            b"MZ old app"
+        );
+    }
+
+    /// Nothing left of a dry run: no folder under `dry_run_dir`, nothing staged or pending in
+    /// the updates folder, the exes untouched, no relaunch.
+    fn assert_nothing_installed(r: &Rig) {
+        let left: Vec<_> = std::fs::read_dir(&r.scratch)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "dry-run folder left: {left:?}");
+        assert!(r.launched.lock().unwrap().is_empty(), "relaunched");
+        assert!(!r.work.exists(), "updates folder touched");
+        assert_eq!(stage::take_pending(&r.work), None);
+        assert_eq!(
+            std::fs::read(r.install.join(APP_EXE)).unwrap(),
+            b"MZ old app"
+        );
+        assert_eq!(
+            std::fs::read(r.install.join(swap::HOOK_EXE)).unwrap(),
+            b"MZ old hook"
+        );
+        assert!(!r.install.join("codenotch.exe.old").exists());
+    }
+
+    #[test]
+    fn check_only_install_downloads_and_verifies_then_installs_nothing() {
+        let r = rig_with(
+            UpdateMode::Notify,
+            &manifest("1.0.0"),
+            true,
+            "CodeNotch",
+            true,
+            false,
+        );
+        r.updater.check(true);
+        until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { .. }))
+        });
+        // A second click runs it again.
+        for _ in 0..2 {
+            r.updater.install();
+            let seen = until(&r.rx, |x| {
+                matches!(
+                    state(x),
+                    Some(UpdateState::DevDownloaded { .. } | UpdateState::Failed { .. })
+                )
+            });
+            let last = seen.last().unwrap();
+            assert!(
+                matches!(state(last), Some(UpdateState::DevDownloaded { version }) if version == "1.1.0"),
+                "{seen:#?}"
+            );
+            assert!(
+                seen.iter().any(|x| matches!(
+                    state(x),
+                    Some(UpdateState::Downloading {
+                        progress: 100,
+                        forced: false,
+                        ..
+                    })
+                )),
+                "live progress: {seen:#?}"
+            );
+            // The sidebar button stays: the version is still on offer.
+            assert_eq!(version(last), Some("1.1.0"));
+            assert!(!seen
+                .iter()
+                .any(|x| matches!(state(x), Some(UpdateState::Installing { .. }))));
+            assert_nothing_installed(&r);
+        }
+        // A re-check goes back to the plain offer.
+        r.updater.check(false);
+        until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { manual: false, .. }))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_nothing_installed(&r);
+    }
+
+    #[test]
+    fn check_only_install_reports_a_corrupted_download() {
+        let zip = stage::tests_package();
+        let body = format!(
+            r#"{{"version":"1.1.0","windows_x64":{{"url":"{ZIP}","sha256":"{}","size":{}}}}}"#,
+            "0".repeat(64),
+            zip.len()
+        );
+        let r = rig_with(UpdateMode::Notify, &body, true, "CodeNotch", true, false);
+        r.updater.check(true);
+        until(&r.rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { .. }))
+        });
+        for _ in 0..2 {
+            r.updater.install();
+            let seen = until(&r.rx, |x| {
+                matches!(
+                    state(x),
+                    Some(UpdateState::DevDownloaded { .. } | UpdateState::Failed { .. })
+                )
+            });
+            let last = seen.last().unwrap();
+            assert!(
+                matches!(state(last), Some(UpdateState::Failed { message, manual: true }) if message == MSG_CHECKSUM),
+                "{seen:#?}"
+            );
+            assert_eq!(version(last), Some("1.1.0"));
+            assert_nothing_installed(&r);
+        }
+    }
+
+    #[test]
+    fn check_only_leaves_a_staged_package_alone() {
+        let (_tmp, install, work) = dirs("CodeNotch");
+        let zip = stage::tests_package();
+        let offer = Offer {
+            version: "1.1.0".into(),
+            notes: String::new(),
+            notes_url: None,
+            forced: false,
+            asset: manifest::Asset {
+                url: ZIP.into(),
+                sha256: stage::sha256_hex(&zip),
+                size: zip.len() as u64,
+            },
+        };
+        let http = FakeHttp::new().on_response(ZIP, HttpResponse::new(200, zip));
+        stage::stage_offer(&http, &offer, &work, false, &mut |_, _| {}).unwrap();
+        std::fs::create_dir_all(work.join("0.5.0")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let updater = Updater::start(
+            UpdaterSetup {
+                http: Arc::new(FakeHttp::new().on(MANIFEST, 200, &manifest("1.0.0"))),
+                current: "1.0.0".into(),
+                exe: Some(install.join(APP_EXE)),
+                work_dir: work.clone(),
+                mode: UpdateMode::Auto,
+                manifest_url: MANIFEST.into(),
+                url_override: None,
+                allow_file: false,
+                allow_dev: false,
+                check_only: true,
+                dry_run_dir: std::env::temp_dir(),
+                first_check: None,
+                every: Duration::from_secs(3600),
+                clock: Arc::new(|| 0),
+                relaunch: Arc::new(|_: &Path, _: &[String]| -> std::io::Result<()> {
+                    panic!("must not relaunch")
+                }),
+                args: Vec::new(),
+                retry: Retry::NONE,
+                backoff: Backoff::DEFAULT,
+            },
+            Box::new(move |x| {
+                let _ = tx.lock().unwrap().send(x);
+            }),
+        );
+        updater.idle(true);
+        updater.check(false);
+        let seen = until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { .. }))
+        });
+        assert!(
+            !seen
+                .iter()
+                .any(|x| matches!(state(x), Some(UpdateState::Ready { .. }))),
+            "{seen:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read(install.join(APP_EXE)).unwrap(), b"MZ old app");
+        assert!(
+            stage::version_dir(&work, "1.1.0").exists(),
+            "not cleaned up"
+        );
+        assert!(work.join("0.5.0").exists(), "not cleaned up");
+    }
+
+    #[test]
+    fn backoff_retries_sooner_then_every_30_min_never_past_the_period() {
+        let b = Backoff::DEFAULT;
+        let every = Duration::from_secs(6 * 3600);
+        let secs = |n| b.delay(n, every).as_secs();
+        assert_eq!(secs(0), 6 * 3600, "a success: the normal period");
+        assert_eq!(secs(1), 15);
+        assert_eq!(secs(2), 60);
+        assert_eq!(secs(3), 5 * 60);
+        assert_eq!(secs(4), 30 * 60);
+        assert_eq!(secs(50), 30 * 60);
+        assert_eq!(secs(u32::MAX), 30 * 60);
+        // Never later than the period.
+        let short = Duration::from_secs(40);
+        assert_eq!(b.delay(1, short).as_secs(), 15);
+        assert_eq!(b.delay(2, short).as_secs(), 40);
+        assert_eq!(b.delay(4, short).as_secs(), 40);
+        assert_eq!(b.delay(0, short).as_secs(), 40);
+    }
+
+    /// Fails the first `fail` manifest requests (no network), then serves `body`.
+    struct Flaky {
+        fail: Mutex<u32>,
+        calls: std::sync::atomic::AtomicU32,
+        body: String,
+    }
+
+    impl Flaky {
+        fn new(fail: u32, body: &str) -> Arc<Flaky> {
+            Arc::new(Flaky {
+                fail: Mutex::new(fail),
+                calls: 0.into(),
+                body: body.into(),
+            })
+        }
+        fn calls(&self) -> u32 {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl HttpClient for Flaky {
+        fn send(
+            &self,
+            _: &codenotch_core::HttpRequest,
+        ) -> Result<HttpResponse, codenotch_core::HttpError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.calls.fetch_add(1, SeqCst);
+            let failed = {
+                let mut left = self.fail.lock().unwrap();
+                let failed = *left > 0;
+                *left = left.saturating_sub(1);
+                failed
+            };
+            if failed {
+                Err(codenotch_core::HttpError::Connect("offline".into()))
+            } else {
+                Ok(HttpResponse::new(200, self.body.as_bytes().to_vec()))
+            }
+        }
+    }
+
+    /// Short retry delays for the tests.
+    const FAST: Backoff = Backoff {
+        steps: &[Duration::from_millis(20), Duration::from_millis(20)],
+        then: Duration::from_millis(20),
+    };
+
+    /// An updater in notify mode on `http`, first automatic check at once.
+    fn scheduled(
+        http: Arc<dyn HttpClient>,
+        backoff: Backoff,
+    ) -> (tempfile::TempDir, mpsc::Receiver<Report>, Updater) {
+        let (tmp, install, work) = dirs("CodeNotch");
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let updater = Updater::start(
+            UpdaterSetup {
+                http,
+                current: "1.0.0".into(),
+                exe: Some(install.join(APP_EXE)),
+                work_dir: work,
+                mode: UpdateMode::Notify,
+                manifest_url: MANIFEST.into(),
+                url_override: None,
+                allow_file: false,
+                allow_dev: false,
+                check_only: false,
+                dry_run_dir: std::env::temp_dir(),
+                first_check: Some(Duration::ZERO),
+                every: Duration::from_secs(3600),
+                clock: Arc::new(|| 1_800_000_000),
+                relaunch: Arc::new(|_: &Path, _: &[String]| -> std::io::Result<()> {
+                    panic!("must not relaunch")
+                }),
+                args: Vec::new(),
+                retry: Retry::NONE,
+                backoff,
+            },
+            Box::new(move |r| {
+                let _ = tx.lock().unwrap().send(r);
+            }),
+        );
+        (tmp, rx, updater)
+    }
+
+    #[test]
+    fn a_zero_delay_checks_at_once() {
+        let started = Instant::now();
+        let (_tmp, rx, _updater) = scheduled(Flaky::new(0, &manifest("1.0.0")), Backoff::DEFAULT);
+        let seen = until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { manual: false, .. }))
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            state(&seen[0]),
+            Some(UpdateState::Checking { manual: false })
+        ));
+    }
+
+    #[test]
+    fn a_failed_automatic_check_is_retried_then_the_period_resumes() {
+        let http = Flaky::new(2, &manifest("1.0.0"));
+        let (_tmp, rx, _updater) = scheduled(http.clone(), FAST);
+        let seen = until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { manual: false, .. }))
+        });
+        let failed = seen
+            .iter()
+            .filter(|x| matches!(state(x), Some(UpdateState::Failed { manual: false, .. })))
+            .count();
+        assert_eq!(failed, 2, "{seen:#?}");
+        assert_eq!(http.calls(), 3);
+        // Back to the hour-long period: no more checks (the 20 ms retry would have run).
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(http.calls(), 3);
+    }
+
+    #[test]
+    fn a_manual_success_cancels_the_pending_retry() {
+        let http = Flaky::new(1, &manifest("1.0.0"));
+        const SLOW: Backoff = Backoff {
+            steps: &[Duration::from_millis(300)],
+            then: Duration::from_millis(300),
+        };
+        let (_tmp, rx, updater) = scheduled(http.clone(), SLOW);
+        until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Failed { .. }))
+        });
+        updater.check(true);
+        until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Available { manual: true, .. }))
+        });
+        assert_eq!(http.calls(), 2);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            http.calls(),
+            2,
+            "the retry was dropped after the manual success"
+        );
+    }
+
+    #[test]
+    fn mode_off_cancels_retries() {
+        let http = Flaky::new(u32::MAX, &manifest("1.0.0"));
+        const SLOW: Backoff = Backoff {
+            steps: &[Duration::from_millis(200)],
+            then: Duration::from_millis(200),
+        };
+        let (_tmp, rx, updater) = scheduled(http.clone(), SLOW);
+        until(&rx, |x| {
+            matches!(state(x), Some(UpdateState::Failed { .. }))
+        });
+        updater.settings(UpdateMode::Off, MANIFEST);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(http.calls(), 1);
     }
 
     #[test]

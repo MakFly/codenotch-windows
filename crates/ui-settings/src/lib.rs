@@ -89,6 +89,19 @@ pub fn show_notice(text: &str, cx: &mut App) -> bool {
     true
 }
 
+/// Send the settings window's debounced edits (text fields, sliders) now, if it is open. Call
+/// it when the app quits, before the engine stops: the window itself only goes away after.
+pub fn flush_pending(cx: &mut App) {
+    let view = cx
+        .default_global::<SettingsWindow>()
+        .open
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade());
+    if let Some(view) = view {
+        view.update(cx, |view, cx| view.flush(cx));
+    }
+}
+
 /// Pages of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {

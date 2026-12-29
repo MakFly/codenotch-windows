@@ -1,10 +1,10 @@
 //! GitHub Copilot.
 //!
-//! Token, first found: the account's `secretEnv` variable, `GH_TOKEN`, `GITHUB_TOKEN`,
-//! `oauth_token` in the `github.com:` block of GitHub CLI's `hosts.yml` (`GH_CONFIG_DIR`,
-//! `XDG_CONFIG_HOME\gh`, `%APPDATA%\GitHub CLI`, `~\.config\gh`), then `gh auth token --hostname
-//! github.com` run hidden (10 s) — the CLI keeps the token in Credential Manager when it can, and
-//! only the CLI itself hands it over. `GET https://api.github.com/copilot_internal/user`:
+//! Token, first found: the account's `secretEnv` variable, `GH_TOKEN`, `GITHUB_TOKEN`, the
+//! active account's `oauth_token` in the `github.com:` block of GitHub CLI's `hosts.yml`
+//! (`GH_CONFIG_DIR`, `XDG_CONFIG_HOME\gh`, `%APPDATA%\GitHub CLI`, `~\.config\gh`), then `gh auth
+//! token --hostname github.com` run hidden (10 s), which gives the active account's token — the
+//! CLI keeps the token in Credential Manager when it can, and only the CLI itself hands it over. `GET https://api.github.com/copilot_internal/user`:
 //! `{copilot_plan, quota_reset_date, quota_snapshots:{premium_interactions, chat, completions, …:
 //!   {entitlement, remaining, used, unlimited, reset_date|reset_at|resets_at}}}`.
 //! An unlimited quota or one without entitlement is not a limit: it draws nothing.
@@ -94,39 +94,69 @@ pub(crate) fn discover(env: &Env) -> bool {
     env_token(None, env, None).is_some() || hosts_file(env).is_some() || find_gh(env).is_some()
 }
 
-/// `key: value` on one YAML line, quotes stripped.
-fn yaml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let v = line
-        .strip_prefix(key)?
-        .strip_prefix(':')?
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'');
-    (!v.is_empty()).then_some(v)
+/// A YAML scalar with its quotes stripped.
+fn unquote(v: &str) -> &str {
+    v.trim().trim_matches(|c| c == '"' || c == '\'')
 }
 
-/// (`user`, `oauth_token`) of the `github.com:` block only (an Enterprise host's token is never
-/// sent to api.github.com). Every indented line of the block is read, nested `users:` included.
+/// (`user`, token) of the `github.com:` block only (an Enterprise host's token is never sent to
+/// api.github.com). `user` is the host-level key (the active account). The token is the
+/// host-level `oauth_token`, else the one under `users.<user>`; never another user's. `None`
+/// when the token is in the keyring (then `gh auth token` hands it over). Keys are placed by
+/// their indentation, so a user named like a key (`user`, `oauth_token`) is still a user.
 pub(crate) fn parse_hosts(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.lines();
-    if !lines.any(|l| l.trim_end() == "github.com:" || l.trim() == "\"github.com\":") {
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
+    let is_host = |l: &str| {
+        !l.starts_with([' ', '\t'])
+            && matches!(
+                l.trim_end(),
+                "github.com:" | "\"github.com\":" | "'github.com':"
+            )
+    };
+    if !lines.any(is_host) {
         return (None, None);
     }
     let (mut user, mut token) = (None, None);
+    let mut user_tokens: Vec<(String, String)> = Vec::new();
+    // Keys from the host level down to the current line, with their indentation.
+    let mut path: Vec<(usize, String)> = Vec::new();
     for line in lines {
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if line.trim().is_empty() {
-                continue;
-            }
-            break;
-        }
         let t = line.trim();
-        if let Some(v) = yaml_value(t, "user") {
-            user.get_or_insert_with(|| v.to_string());
+        if t.is_empty() || t.starts_with('#') {
+            continue;
         }
-        if let Some(v) = yaml_value(t, "oauth_token") {
-            token.get_or_insert_with(|| v.to_string());
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            break; // the next host
+        }
+        let Some((key, value)) = t.split_once(':') else {
+            continue;
+        };
+        while path.last().is_some_and(|(i, _)| *i >= indent) {
+            path.pop();
+        }
+        path.push((indent, unquote(key).to_string()));
+        let value = unquote(value);
+        if value.is_empty() {
+            continue;
+        }
+        let keys: Vec<&str> = path.iter().map(|(_, k)| k.as_str()).collect();
+        match keys.as_slice() {
+            ["user"] => user = Some(value.to_string()),
+            ["oauth_token"] => token = Some(value.to_string()),
+            ["users", name, "oauth_token"] => {
+                user_tokens.push((name.to_string(), value.to_string()))
+            }
+            _ => {}
         }
     }
+    let token = token.or_else(|| {
+        let user = user.as_deref()?;
+        user_tokens
+            .into_iter()
+            .find(|(name, _)| name == user)
+            .map(|(_, t)| t)
+    });
     (user, token)
 }
 
@@ -490,6 +520,59 @@ mod tests {
             parse_hosts("github.com:\n  user: \"octocat\"\n  oauth_token: 'tok'\n"),
             (Some("octocat".into()), Some("tok".into()))
         );
+    }
+
+    #[test]
+    fn multi_account_uses_the_active_user_only() {
+        let gh = "github.com:\n    git_protocol: https\n    users:\n        alice:\n            oauth_token: gho_A\n        bob:\n            oauth_token: gho_B\n    oauth_token: gho_B\n    user: bob\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), Some("gho_B".into())));
+        // Host-level keys first, 2-space indent, quoted values.
+        let gh = "github.com:\n  user: \"alice\"\n  oauth_token: 'gho_A'\n  users:\n    bob:\n      oauth_token: gho_B\n    alice:\n      oauth_token: gho_A\n";
+        assert_eq!(
+            parse_hosts(gh),
+            (Some("alice".into()), Some("gho_A".into()))
+        );
+        // No host-level token: the active user's own entry, not the first one.
+        let gh = "github.com:\n    users:\n        alice:\n            oauth_token: gho_A\n        bob:\n            oauth_token: gho_B\n    user: bob\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), Some("gho_B".into())));
+        // Tokens in the keyring: no token, so `gh auth token` runs.
+        let gh = "github.com:\n    users:\n        alice:\n        bob:\n    git_protocol: https\n    user: bob\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), None));
+        let c = pick(None, Some(gh), || Some("bob-from-gh".into())).unwrap();
+        assert_eq!(
+            (c.token.as_str(), c.username.as_deref()),
+            ("bob-from-gh", Some("bob"))
+        );
+        // The active user's token is in the keyring, another user's in the file: never theirs.
+        let gh = "github.com:\n    users:\n        alice:\n            oauth_token: gho_A\n        bob:\n    user: bob\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), None));
+        // No active user: no user token is picked.
+        let gh = "github.com:\n    users:\n        alice:\n            oauth_token: gho_A\n";
+        assert_eq!(parse_hosts(gh), (None, None));
+    }
+
+    #[test]
+    fn users_named_like_keys_are_users() {
+        let gh = "github.com:\n    users:\n        user:\n            oauth_token: gho_U\n        oauth_token:\n            oauth_token: gho_O\n        carol:\n            oauth_token: gho_C\n    user: carol\n";
+        assert_eq!(
+            parse_hosts(gh),
+            (Some("carol".into()), Some("gho_C".into()))
+        );
+        let gh = "github.com:\n    users:\n        carol:\n            oauth_token: gho_C\n        user:\n            oauth_token: gho_U\n    user: user\n";
+        assert_eq!(parse_hosts(gh), (Some("user".into()), Some("gho_U".into())));
+        let gh = "github.com:\n    user: oauth_token\n    users:\n        oauth_token:\n            oauth_token: gho_O\n";
+        assert_eq!(
+            parse_hosts(gh),
+            (Some("oauth_token".into()), Some("gho_O".into()))
+        );
+    }
+
+    #[test]
+    fn enterprise_blocks_around_github_com_are_ignored() {
+        let gh = "github.com:\n    users:\n        bob:\n    user: bob\nghe.example.com:\n    users:\n        bob:\n            oauth_token: enterprise\n    oauth_token: enterprise\n    user: bob\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), None));
+        let gh = "ghe.example.com:\n    user: bob\n    oauth_token: enterprise\n\n\"github.com\":\n    # comment\n\n    user: bob\n    oauth_token: public\n";
+        assert_eq!(parse_hosts(gh), (Some("bob".into()), Some("public".into())));
     }
 
     #[test]

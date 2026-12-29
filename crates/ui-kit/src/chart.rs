@@ -1,6 +1,6 @@
-//! Stacked area chart in the shadcn/ui "Area Chart - Interactive" style, drawn on a gpui
-//! canvas: one band per series (vertical gradient fill from 80 % to 10 % of the series colour,
-//! 1.5 px stroke, monotone curve that never overshoots), faint horizontal grid lines (`border`/50,
+//! Stacked area chart (interactive, with a hover cursor and tooltip), drawn on a gpui
+//! canvas: one band per series (vertical fill fading from 55 % to 8 % of the series colour,
+//! 1.5 px stroke, monotone curve that never overshoots), faint horizontal grid lines (hairline,
 //! no axis lines) on "nice" values with compact, subtle y labels in a left gutter, muted x labels with a minimum gap.
 //! The last point can be marked partial (today): its segment is drawn lighter and dashed.
 //! With few points (≤ [`DOT_MAX_POINTS`]) every point gets a small dot. Hovering shows a
@@ -30,7 +30,7 @@ const TOP_PAD: f32 = 8.0;
 /// Points drawn as dots up to this many points per series.
 pub const DOT_MAX_POINTS: usize = 14;
 /// Y label size and the gap between the gutter and the plot.
-const Y_LABEL_SIZE: f32 = 11.0;
+const Y_LABEL_SIZE: f32 = 12.0;
 const Y_GUTTER_GAP: f32 = 8.0;
 /// Opacity factor of the partial (last) segment's fill.
 const PARTIAL_FILL: f32 = 0.45;
@@ -360,8 +360,8 @@ fn paint_chart(bounds: Bounds<Pixels>, t: &Theme, p: &Plot, window: &mut Window)
         let y = y.min(h - 1.0);
         window.paint_quad(gpui::fill(
             Bounds::new(pt(o, 0.0, y), gpui::size(px(w), px(1.0))),
-            // shadcn chart grid: `stroke-border/50`.
-            t.border.opacity(0.5),
+            // A quiet grid: the hairline, a little lighter.
+            t.border.opacity(0.7),
         ));
     }
     let values: Vec<&[f64]> = p.series.iter().map(|s| s.values.as_slice()).collect();
@@ -418,8 +418,8 @@ fn paint_chart(bounds: Bounds<Pixels>, t: &Theme, p: &Plot, window: &mut Window)
                     path,
                     linear_gradient(
                         180.0,
-                        linear_color_stop(s.color.opacity(0.8 * alpha), 0.0),
-                        linear_color_stop(s.color.opacity(0.1 * alpha), 1.0),
+                        linear_color_stop(s.color.opacity(0.55 * alpha), 0.0),
+                        linear_color_stop(s.color.opacity(0.08 * alpha), 1.0),
                     ),
                 );
             }
@@ -644,7 +644,7 @@ impl RenderOnce for AreaChart {
                     .justify_end()
                     .text_size(px(Y_LABEL_SIZE))
                     // Subtle: the x labels and the tooltip carry the figures.
-                    .text_color(t.muted_foreground.opacity(0.75))
+                    .text_color(t.muted_foreground)
                     .whitespace_nowrap()
                     .child(label),
             );

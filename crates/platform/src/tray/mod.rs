@@ -1,9 +1,10 @@
 //! System tray icon + menu (tray-icon crate). Create and use on the UI thread only (the gpui
 //! main thread, which pumps the Win32 messages the tray window needs).
 //!
-//! * Menu: Refresh all, Settings…, Game mode (checked when the config switch is on; a click
-//!   toggles it), then Quit CodeNotch. Opens on left and right click. Rebuilt only when an
-//!   entry changed (language, game-mode switch).
+//! * Menu: "Update to 1.2.0" while a newer version is on offer (opens the settings window,
+//!   where the Update button is), Refresh all, Settings…, Game mode (checked when the config
+//!   switch is on; a click toggles it), then Quit CodeNotch. Opens on left and right click.
+//!   Rebuilt only when an entry changed (language, game-mode switch, update entry).
 //! * Tooltip: "CodeNotch — Claude 61% · Codex 23%" (see [`model::tooltip_text`]).
 //! * Icon: application artwork; with `trayShowsUsage` it has a bar showing the worst
 //!   headline percentage, coloured by grade.
@@ -25,6 +26,8 @@ pub use model::tooltip_text;
 pub enum TrayEvent {
     RefreshAll,
     OpenSettings,
+    /// "Update to …": the caller opens the settings window (its Update button installs).
+    OpenUpdate,
     /// Flip `settings.game_mode` (the caller saves the config).
     ToggleGameMode,
     Quit,

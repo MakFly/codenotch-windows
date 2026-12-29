@@ -130,6 +130,10 @@ pub(crate) struct Engine {
     /// Profile keys reserved by explicit Claude adds until sign-in completes.
     pending_claude: HashSet<String>,
     no_provider: HashSet<String>,
+    /// The config file failed to load (`EngineOptions::storage_error`): the engine runs on
+    /// defaults and never writes the file on its own, nor prunes data kept for accounts it
+    /// cannot see. Cleared by the first explicit save, made after a backup of the file.
+    config_load_failed: bool,
     /// Teams sync: decisions and the link to its worker (see `teams`).
     teams: teams::Teams,
 }
@@ -218,6 +222,7 @@ impl Engine {
         notifier.set_accounts(&snap.config.accounts);
 
         let started = Instant::now();
+        let config_load_failed = opts.storage_error.is_some();
         let mut engine = Engine {
             analytics_next: tuning.analytics_delay.map(|d| started + d),
             updater: None,
@@ -261,6 +266,7 @@ impl Engine {
             discovering: false,
             pending_claude: HashSet::new(),
             no_provider: HashSet::new(),
+            config_load_failed,
             teams: teams::Teams::new(now),
         };
         engine.restore_schedules(now);
@@ -701,7 +707,8 @@ impl Engine {
             self.forecast_next = instant + FORECAST_EVERY;
             self.refresh_forecasts(now);
         }
-        if instant >= self.prune_next {
+        // `history_hours` may be a default standing in for a config that failed to load.
+        if instant >= self.prune_next && !self.config_load_failed {
             self.prune_next = instant + self.tuning.prune_every;
             let hours = self.snap.config.settings.history_hours;
             match self.history.prune(now, hours) {
@@ -805,12 +812,28 @@ impl Engine {
         self.sink.emit(Event::Notice(tr(lang, english).to_string()));
     }
 
+    /// Save after an engine-side change (discovery, sign-in, hooks result, recentre). Skipped
+    /// while the config failed to load: the file on disk is the user's, the memory copy is
+    /// defaults. The load error stays in `snap.storage_error`.
     fn save_config(&mut self) {
+        if self.config_load_failed {
+            log::warn!("config not saved: it failed to load, only an explicit save writes it");
+            return;
+        }
+        self.write_config();
+    }
+
+    /// Write the config file; true when it was written.
+    fn write_config(&mut self) -> bool {
         match self.snap.config.save(&self.opts.paths.config()) {
-            Ok(()) => self.snap.storage_error = None,
+            Ok(()) => {
+                self.snap.storage_error = None;
+                true
+            }
             Err(err) => {
                 log::warn!("config not saved: {err}");
                 self.snap.storage_error = Some(err.to_string());
+                false
             }
         }
     }
@@ -845,16 +868,19 @@ impl Engine {
         self.sched.retain(|id, _| ids.contains(id));
         self.no_provider.retain(|id| ids.contains(id));
         self.recent.retain(|id, _| ids.contains(id));
-        let before = self.state.clone();
-        self.state.readings.retain(|id, _| ids.contains(id));
-        self.state.backoff_until.retain(|id, _| ids.contains(id));
-        for key in [LAST_ATTEMPT_KEY, CLAUDE_429_KEY] {
-            let mut map = int_map(&self.state, key);
-            map.retain(|id, _| ids.contains(id));
-            set_int_map(&mut self.state, key, &map);
-        }
-        if self.state != before {
-            self.state_dirty = true;
+        // Accounts missing from a config that failed to load keep their persisted state.
+        if !self.config_load_failed {
+            let before = self.state.clone();
+            self.state.readings.retain(|id, _| ids.contains(id));
+            self.state.backoff_until.retain(|id, _| ids.contains(id));
+            for key in [LAST_ATTEMPT_KEY, CLAUDE_429_KEY] {
+                let mut map = int_map(&self.state, key);
+                map.retain(|id, _| ids.contains(id));
+                set_int_map(&mut self.state, key, &map);
+            }
+            if self.state != before {
+                self.state_dirty = true;
+            }
         }
         // New enabled accounts: staggered first fetch.
         let new: Vec<String> = self
@@ -1019,9 +1045,25 @@ impl Engine {
         // The UI sends whole configs built from its last snapshot, which may predate an
         // engine-side change (discovery, sign-in, hooks result): keep those.
         keep_engine_owned(&self.snap.config, &mut config, &self.opts.env);
+        if self.config_load_failed {
+            // Replacing a file that failed to load: keep a copy of it first, or write nothing.
+            let path = self.opts.paths.config();
+            match Config::backup(&path) {
+                Ok(Some(copy)) => log::info!("config: kept a copy as {}", copy.display()),
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("config not saved: {err}");
+                    self.snap.storage_error = Some(err.to_string());
+                    self.sink.emit(Event::Notice(err.to_string()));
+                    return;
+                }
+            }
+        }
         let launch = config.settings.launch_at_startup;
         self.snap.config = config;
-        self.save_config();
+        if self.write_config() {
+            self.config_load_failed = false;
+        }
         if launch != self.opts.system.launch_at_startup() {
             if let Err(err) = self.opts.system.set_launch_at_startup(launch) {
                 self.sink.emit(Event::Notice(err.to_string()));
@@ -1427,11 +1469,15 @@ impl Engine {
     /// A report from the updater. False = the new version runs: stop the engine and quit.
     fn on_update(&mut self, report: update::Report) -> bool {
         match report {
-            update::Report::State { state, last_check } => {
+            update::Report::State {
+                state,
+                last_check,
+                version,
+            } => {
                 self.snap.update = state;
                 self.snap.update_checked_at = last_check;
+                self.snap.update_version = version;
             }
-            update::Report::NewVersion { version } => self.notify_new_version(&version),
             update::Report::Restart => {
                 log::info!("update: quitting for the new version");
                 self.publish(true);
@@ -1441,39 +1487,6 @@ impl Engine {
             }
         }
         true
-    }
-
-    /// Windows notification for a newly found version (notify mode, notifications on, not in
-    /// game mode or behind a full-screen app).
-    fn notify_new_version(&self, version: &str) {
-        let s = &self.snap.config.settings;
-        if s.update_mode() != UpdateMode::Notify
-            || !s.notifications
-            || s.game_mode
-            || self.desktop.game_mode
-            || self.desktop.fullscreen
-        {
-            return;
-        }
-        let Some(toast) = self.toast.clone() else {
-            return;
-        };
-        let lang = s.lang();
-        let title = codenotch_core::i18n::fill(
-            tr(lang, "CodeNotch {version} is available"),
-            &[("version", version)],
-        );
-        let body = tr(lang, "Open CodeNotch to install it.").to_string();
-        let spawned = std::thread::Builder::new()
-            .name("codenotch-update-toast".into())
-            .spawn(move || {
-                if let Err(err) = toast.show(&title, &body) {
-                    log::debug!("update notification not shown: {err}");
-                }
-            });
-        if let Err(err) = spawned {
-            log::warn!("cannot start the notification thread: {err}");
-        }
     }
 
     fn start_activity(&mut self) {
