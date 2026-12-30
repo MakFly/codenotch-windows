@@ -1,12 +1,12 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "min_version": "0.1.0",
   "published_at": "2026-12-30",
-  "notes": "CodeNotch for Windows 0.3.0.",
-  "notes_url": "https://github.com/MakFly/codenotch-windows/releases/tag/v0.3.0",
+  "notes": "CodeNotch for Windows 0.4.0.",
+  "notes_url": "https://github.com/MakFly/codenotch-windows/releases/tag/v0.4.0",
   "windows_x64": {
-    "url": "https://github.com/MakFly/codenotch-windows/releases/download/v0.3.0/CodeNotch-0.3.0.zip",
-    "sha256": "44dac499d584f8b2d7fee714017a63205c4a690ea61f25d3860ab3a7246e1b8e",
-    "size": 7827161
+    "url": "https://github.com/MakFly/codenotch-windows/releases/download/v0.4.0/CodeNotch-0.4.0.zip",
+    "sha256": "c4b651ad3420f13f167a70d944b29ae27b85bd0b991512857958d65afac29345",
+    "size": 8005204
   }
 }
