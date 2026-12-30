@@ -20,6 +20,8 @@ pub mod ids {
     pub const OPENCODE: &str = "demo-opencode";
     pub const CUSTOM: &str = "demo-custom";
     pub const QODER: &str = "demo-qoder";
+    /// The sample remote machine ("dev"), read over SSH.
+    pub const REMOTE_DEV: &str = "m-demo-dev";
 }
 
 fn account(id: &str, kind: ProviderKind, name: &str) -> Account {
@@ -131,6 +133,11 @@ impl Snapshot {
             language: "en".into(),
             weekly_ring: WeeklyRing::Outside,
             onboarding_done: Some(true),
+            remote_machines: vec![{
+                let mut dev = crate::config::RemoteMachine::new("dev", "dev@devbox");
+                dev.id = ids::REMOTE_DEV.into();
+                dev
+            }],
             ..Settings::default()
         };
         let config = Config {
@@ -334,6 +341,14 @@ impl Snapshot {
         snap.update_checked_at = Some(now - 3600);
         snap.update_version = Some("0.1.1".into());
         snap.analytics = Some(demo_analytics(now));
+        snap.remote = vec![crate::remote::RemoteStatus {
+            id: ids::REMOTE_DEV.into(),
+            state: crate::remote::RemoteState::Ok,
+            last_ok_at: Some(now - 9 * 60),
+            sessions: 41,
+            skipped_zst: 0,
+            error: None,
+        }];
         demo_forecasts(&mut snap, now);
         snap
     }
@@ -600,8 +615,9 @@ fn demo_analytics(now: i64) -> AnalyticsSummary {
     }
 }
 
-/// Plausible statistics tables for the demo: a year of weekday-heavy usage on three models.
-/// Not tied to the summary totals above.
+/// Plausible statistics tables for the demo: a year of weekday-heavy usage on three models on
+/// this PC, plus a lighter, evening-heavy use of Sonnet and Codex on the remote machine "dev"
+/// ([`ids::REMOTE_DEV`]). Not tied to the summary totals above.
 fn demo_detail(now: i64, days: u32) -> crate::analytics::AnalyticsDetail {
     use crate::analytics::*;
     use chrono::{Datelike, Duration};
@@ -619,62 +635,82 @@ fn demo_detail(now: i64, days: u32) -> crate::analytics::AnalyticsDetail {
     let mut facts = Vec::new();
     let mut sessions = Vec::new();
     let mut hours = Vec::new();
-    for i in 0..i64::from(fdays) {
-        let date = today - Duration::days(i);
-        let wd = date.weekday().num_days_from_monday() as u64;
-        // Cheap deterministic noise.
-        let noise = (i as u64).wrapping_mul(2_654_435_761) % 100;
-        if wd >= 5 && noise < 70 || noise < 8 {
-            continue;
-        }
-        for (k, (provider, model, per_token)) in models.iter().enumerate() {
-            let base = [300_000u64, 900_000, 250_000][k];
-            let tokens = TokenCounts {
-                input: base / 10 * (1 + noise % 7),
-                output: base / 30 * (1 + noise % 5),
-                cache_read: base * (2 + noise % 9),
-                cache_write: base / 8 * (1 + noise % 3),
-            };
-            let n = 1 + (noise % 4) as u32;
-            facts.push(UsageFact {
-                date: fmt(date),
-                provider: provider.clone(),
-                model: (*model).into(),
-                tokens,
-                cost_usd: tokens.total() as f64 * per_token,
-                unpriced_tokens: 0,
-                sessions: n,
-            });
-            for _ in 0..n {
-                sessions.push(SessionFact {
-                    provider: provider.clone(),
-                    activity: vec![SessionActivity {
-                        date: fmt(date),
-                        model: (*model).into(),
-                    }],
-                });
+    // (machine, scale per model): the remote box runs Sonnet and Codex only, lighter.
+    let machines: [(&str, [u64; 3]); 2] = [("", [10, 10, 10]), (ids::REMOTE_DEV, [0, 4, 3])];
+    for (machine, scale) in machines {
+        for i in 0..i64::from(fdays) {
+            let date = today - Duration::days(i);
+            let wd = date.weekday().num_days_from_monday() as u64;
+            // Cheap deterministic noise.
+            let noise = (i as u64).wrapping_mul(2_654_435_761) % 100;
+            if wd >= 5 && noise < 70 || noise < 8 {
+                continue;
             }
-        }
-    }
-    for (provider, model, per_token) in &models {
-        for weekday in 0..7u8 {
-            for hour in 8..20u8 {
-                let w = if weekday >= 5 { 1 } else { 4 };
-                let peak = 12 - (i64::from(hour) - 14).unsigned_abs().min(6);
-                let tokens = 40_000 * w * peak;
-                hours.push(HourCell {
+            for (k, (provider, model, per_token)) in models.iter().enumerate() {
+                if scale[k] == 0 || (!machine.is_empty() && noise.is_multiple_of(3)) {
+                    continue;
+                }
+                let base = [300_000u64, 900_000, 250_000][k] * scale[k] / 10;
+                let tokens = TokenCounts {
+                    input: base / 10 * (1 + noise % 7),
+                    output: base / 30 * (1 + noise % 5),
+                    cache_read: base * (2 + noise % 9),
+                    cache_write: base / 8 * (1 + noise % 3),
+                };
+                let n = 1 + (noise % 4) as u32;
+                facts.push(UsageFact {
+                    date: fmt(date),
+                    machine: machine.into(),
                     provider: provider.clone(),
                     model: (*model).into(),
-                    weekday,
-                    hour,
                     tokens,
-                    cost_usd: tokens as f64 * per_token,
+                    cost_usd: tokens.total() as f64 * per_token,
                     unpriced_tokens: 0,
+                    sessions: n,
                 });
+                for _ in 0..n {
+                    sessions.push(SessionFact {
+                        machine: machine.into(),
+                        provider: provider.clone(),
+                        activity: vec![SessionActivity {
+                            date: fmt(date),
+                            model: (*model).into(),
+                        }],
+                    });
+                }
             }
         }
     }
-    facts.sort_by(|a, b| a.date.cmp(&b.date));
+    for (machine, scale) in machines {
+        for (k, (provider, model, per_token)) in models.iter().enumerate() {
+            if scale[k] == 0 {
+                continue;
+            }
+            let (from, centre) = if machine.is_empty() {
+                (8, 14)
+            } else {
+                (17, 21)
+            };
+            for weekday in 0..7u8 {
+                for hour in from..(from + 12).min(24u8) {
+                    let w = if weekday >= 5 { 1 } else { 4 };
+                    let peak = 12 - (i64::from(hour) - centre).unsigned_abs().min(6);
+                    let tokens = 4_000 * w * peak * scale[k];
+                    hours.push(HourCell {
+                        machine: machine.into(),
+                        provider: provider.clone(),
+                        model: (*model).into(),
+                        weekday,
+                        hour,
+                        tokens,
+                        cost_usd: tokens as f64 * per_token,
+                        unpriced_tokens: 0,
+                    });
+                }
+            }
+        }
+    }
+    facts.sort_by(|a, b| a.date.cmp(&b.date).then(a.machine.cmp(&b.machine)));
     let previous_to = back(days) - Duration::days(1);
     AnalyticsDetail {
         today: fmt(today),
@@ -694,6 +730,40 @@ fn demo_detail(now: i64, days: u32) -> crate::analytics::AnalyticsDetail {
 mod tests {
     use super::*;
     use crate::format::cell_figure;
+
+    #[test]
+    fn demo_has_a_remote_machine_with_figures() {
+        let s = Snapshot::demo_at(1_800_000_000);
+        let m = &s.config.settings.remote_machines;
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            (m[0].id.as_str(), m[0].name.as_str()),
+            (ids::REMOTE_DEV, "dev")
+        );
+        assert_eq!(s.remote.len(), 1);
+        assert_eq!(s.remote[0].state, crate::remote::RemoteState::Ok);
+        let d = &s.analytics.as_ref().unwrap().detail;
+        assert_eq!(
+            d.machines_in(&d.facts_from, &d.today),
+            ["", ids::REMOTE_DEV]
+        );
+        let f = crate::analytics::UsageFilter::all().on_machines([ids::REMOTE_DEV]);
+        let dev = d.totals(&f, &d.facts_from, &d.today);
+        let all = d.totals(
+            &crate::analytics::UsageFilter::all(),
+            &d.facts_from,
+            &d.today,
+        );
+        assert!(dev.tokens.total() > 0 && dev.tokens.total() < all.tokens.total() / 2);
+        assert!(dev.sessions > 0);
+        let evening: u64 = d.week_hour_tokens(&f).iter().map(|day| day[21]).sum();
+        assert!(evening > 0, "the dev box works in the evening");
+        // A detected-only demo keeps the machine (Claude and Codex are its providers).
+        let some = Snapshot::demo_for(&[ProviderKind::Claude], 1_800_000_000);
+        let d = &some.analytics.as_ref().unwrap().detail;
+        assert!(d.facts.iter().all(|f| f.provider == ProviderKind::Claude));
+        assert!(d.facts.iter().any(|f| f.machine == ids::REMOTE_DEV));
+    }
 
     #[test]
     fn demo_covers_every_state() {

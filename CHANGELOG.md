@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+### Added
+
+- Grok Build (Cursor became the Grok Build desktop app on 2026-11-30): the Grok account reads the
+  Grok Build CLI 2.x session (`cursor::session` in `~\.grok\auth.json`). An X Subscription
+  account (unified) shows its one weekly pool ("Weekly limit", the Grok Build share of it in the
+  detail, `Cursor` and `GrokBuild` product lines summed) and the paid additional usage ("$x of
+  $y"), with the plan (Plus, Premium, Super, Ultra) from `GetPlanInfo`, never "SuperGrok" from the
+  CLI's cache. Not unified: the legacy SuperGrok meter as before, or, without a legacy entry, the
+  Cursor plan's monthly usage; a refused session falls back to the legacy entry or "Run grok
+  login". Without `cursor::session` nothing changes. The Cursor account reads the same weekly pool
+  through the same code when its session is unified, otherwise its usage summary as before.
+  One in-memory token exchange serves both accounts; a 429 keeps the last reading and backs off.
+  Any Cursor account signed in with a JWT, legacy plans included, is checked on `api2.cursor.sh`
+  and may get a short-lived in-memory xAI token, at most about once an hour (a legacy account is
+  remembered as such for an hour whatever the xAI side answers). An account once seen unified
+  stays so until an answer disproves it: a failed lookup keeps its last weekly reading, never the
+  monthly summary.
+- New host `api2.cursor.sh` (plan info, token exchange, the Cursor plan's usage). A Cursor JWT is
+  only ever sent there (and the desktop app's cookie to `cursor.com`), an xAI token only to
+  `cli-chat-proxy.grok.com`, checked in one place; tokens are never logged or written.
+- One ring for one pool: a Grok and a Cursor account reading the same pool (same account subject)
+  show one ring, one taskbar / tray entry, one hover card, one set of alerts and one Team sync
+  reading. The unified pool is shown by the Grok account ("Grok Build" while it keeps its default
+  name), a legacy Cursor plan read by both by the Cursor account; when that one is turned off,
+  removed or failing the other is shown (an account hidden from the notch gives way to the visible
+  one), and a passing failure never splits the ring. Alerts already sent move to the pool's
+  bookkeeping, so updating repeats none. Both rows
+  stay on the Accounts page, the hidden one saying "Same usage as …, shown once". Its activity
+  counts for the shown ring. Readings carry an opaque pool key in `state.json` (a hash, no e-mail
+  or token; older files load unchanged).
+- List prices of the X Subscription for Grok (and Cursor when read through it): Plus $8, Premium
+  $30, Super $100, Ultra $200 a month, as of 2026-12 (docs.grok.com/x-subscription/pricing); the
+  other list prices keep their 2026-06 date.
+- Analytics counts the Claude Code and Codex tokens and costs of other machines too, read over SSH
+  (`remoteMachines`): no live activity, no quotas, nothing installed on or written to the machine,
+  no port opened. The system OpenSSH client runs a read-only Python script (standard library,
+  3.8+, any login shell, lowest CPU priority) that sends back only usage numbers, model ids,
+  working directories, timestamps and ids, never prompts, answers, code or tool output. Reads are
+  incremental and resumable (rounds of at most 45 s; a session archived or compressed by Codex is
+  never counted twice; `.jsonl.zst` with Python 3.14 or the `zstd` command), one cache file per
+  machine (`analytics-remote-<id>.json`) that keeps the history the machine deletes. Every figure
+  carries its machine (`machine` on facts, `UsageFilter::machines`); totals count every enabled
+  machine, the plan comparison and the forecasts' usual hours only the machines set to the same
+  plans (`samePlans`, default on); Team sync never exports remote usage. Clear errors for a missing
+  OpenSSH client, a refused key, an unknown or changed host key, an unreachable machine and a
+  missing `python3`. `cargo run -p codenotch-analytics --example remote_check -- <host>` reads a
+  machine and prints aggregates only.
+- Analytics → **Machines**: add a machine by its SSH alias or `user@host` (checked as you type, no
+  machine twice; an optional **Test** shows the Python version and the Claude Code / Codex session
+  counts found, or the error; Enter adds and the first read starts by itself). Each row shows
+  where the reading stands ("First read in progress…", "Read 3m ago · N sessions", or the error
+  with the figures already read kept, and the compressed Codex sessions the machine could not
+  read), an on/off switch and a "…" menu: Read now, Same subscriptions as this PC, Rename,
+  Remove… (asks first: the machine's saved history is deleted from this PC, sessions it already
+  deleted cannot be read again, nothing changes on the machine). A caption says what leaves the
+  machine.
+- Analytics: a machine filter (All machines / This PC / each machine) next to provider and model,
+  shown once a machine is configured. It applies to every figure and chart and narrows the
+  provider and model choices; it falls back to All when the machine is turned off or removed.
+  With one machine picked, the heading gives its API-equivalent cost without the paid comparison
+  and the Plans section says it covers every machine sharing the plans; with All, a caption names
+  the machines on other subscriptions. The period folds into a select whenever the filters would
+  not fit on one line.
+
+### Changed
+
+- Cursor: the desktop app's profile is read from `%APPDATA%\Cursor` while its `state.vscdb`
+  exists, else from `%APPDATA%\Grok Build` (both: Cursor's unless it holds no session), with the
+  `Local State` key of the same folder; discovery and the Cursor activity follow. An explicit
+  `profilePath` still wins. Sign-in texts say "Cursor / Grok Build".
+- Accounts: the drag handle of each account row is now always shown, in the text colour, and
+  matches the one in shadcn's tables: Tabler's six-dot grip at 12 px, centred in a 28 px grab zone
+  8 px from the list edge, with 8 px of clear space before the provider logo (the row content
+  moves 28 px right; the floating copy while dragging shows the same grip in the same place).
+
+### Fixed
+
+- Analytics: large figures stay short and readable: billions of tokens read "B" ("Md" in French),
+  a figure just under a unit rounds into the next one ("1.0M", never "1000.0k"), amounts of 1,000
+  or more drop their cents in the overview, the heading and the By model rows, chart axes show
+  "$25k" from 10,000, and session counts are grouped ("2,417").
+
 ## 0.3.0 — 2026-12-30
 
 ### Changed

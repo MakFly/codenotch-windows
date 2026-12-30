@@ -68,6 +68,14 @@ pub static FR: &[(&str, &str)] = &[
     ("Grok is rate limiting; the last reading stands", "Grok limite les requêtes ; le dernier relevé est conservé"),
     ("Grok has nothing metered on this account yet", "Grok ne mesure encore rien sur ce compte"),
     ("Grok returned no billing config", "Grok n'a renvoyé aucune configuration de facturation"),
+    // --- Grok Build (unified pool, Cursor session) ---
+    ("Usage limit", "Limite d'usage"),
+    ("Additional usage", "Usage additionnel"),
+    ("{amount} prepaid", "{amount} prépayés"),
+    ("Grok Build reported no usage figure yet", "Grok Build n'a encore signalé aucun chiffre d'usage"),
+    ("Cursor plan via Grok CLI", "Offre Cursor via la CLI Grok"),
+    ("Grok Build could not be read", "Impossible de lire Grok Build"),
+    ("waiting before the next token exchange", "attente avant le prochain échange de jeton"),
     // --- custom endpoint ---
     ("No endpoint configured", "Aucun point d'accès configuré"),
     (
@@ -171,6 +179,24 @@ mod tests {
                 FR.iter().any(|(k, _)| *k == key),
                 "no French entry for template {key:?}"
             );
+        }
+    }
+
+    #[test]
+    fn grok_build_messages_have_french_entries() {
+        use crate::{grok, grok_build};
+        for key in [
+            grok_build::LABEL_ADDITIONAL,
+            grok_build::LABEL_USAGE_LIMIT,
+            grok_build::TPL_PREPAID,
+            grok_build::NOTE_NO_FIGURE,
+            grok::VIA_CURSOR_PLAN,
+        ] {
+            assert!(
+                FR.iter().any(|(k, _)| *k == key),
+                "no French entry for {key:?}"
+            );
+            assert_ne!(tr_in(Lang::Fr, key, FR), key);
         }
     }
 

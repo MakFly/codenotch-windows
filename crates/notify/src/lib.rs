@@ -14,6 +14,11 @@
 //!   reset: `AlertKind::Forecast { minutes_left }`, once per window per period.
 //! * **Reset detection** — [`ResetWatcher`]. Gives `Event::ResetDetected`
 //!   (when `resetCards`) and an `AlertKind::Reset` alert (when `resetAlerts`).
+//! * **Shared pools** — an account shown for a usage pool other accounts read too
+//!   (`codenotch_core::pool`, e.g. Grok Build seen from the CLI and the desktop app) goes
+//!   through [`Notifier::process_pooled`]: detectors and `alerts_sent` are kept per pool
+//!   (`pool:<key>`), so the pool is alerted once whichever account read it. The engine does not
+//!   process the accounts hidden behind it at all.
 //! * **Gating** — `notifications` is the master switch for every alert (reset cards are
 //!   governed by `resetCards` alone). While a full-screen app or game is in front
 //!   ([`DesktopContext`], or `settings.game_mode`), on-screen output (toast, `Event::Alert`,
@@ -46,7 +51,7 @@ use codenotch_core::model::{
 use codenotch_core::secrets::SecretStore;
 use codenotch_core::state::PersistedState;
 use codenotch_core::{Account, Env, Error, HttpClient, Result, Settings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use channels::{MAX_RETRY_AFTER_SECS, REQUEST_TIMEOUT, TELEGRAM_API};
@@ -115,6 +120,8 @@ pub struct Notifier {
     resets: ResetWatcher,
     toast: Option<Arc<dyn ToastSink>>,
     names: HashMap<String, String>,
+    /// Accounts that keep their default name ("Grok Build" when they read the unified pool).
+    default_named: HashSet<String>,
     /// Last fresh percent seen in this run, per (account, window).
     baselines: HashMap<(String, String), f64>,
     delivery: Delivery,
@@ -148,6 +155,7 @@ impl Notifier {
             resets: ResetWatcher::new(),
             toast: None,
             names: HashMap::new(),
+            default_named: HashSet::new(),
             baselines: HashMap::new(),
             delivery: Delivery::Background,
         }
@@ -181,6 +189,11 @@ impl Notifier {
             .iter()
             .map(|a| (a.id.clone(), account_label(a)))
             .collect();
+        self.default_named = accounts
+            .iter()
+            .filter(|a| codenotch_core::pool::has_default_name(a))
+            .map(|a| a.id.clone())
+            .collect();
     }
 
     #[cfg(test)]
@@ -189,6 +202,11 @@ impl Notifier {
     }
 
     fn display_name(&self, reading: &Reading) -> String {
+        if self.default_named.contains(&reading.account_id)
+            && codenotch_core::pool::reading_is_unified(Some(reading))
+        {
+            return codenotch_core::pool::UNIFIED_PRODUCT.to_string();
+        }
         self.names
             .get(&reading.account_id)
             .cloned()
@@ -201,6 +219,44 @@ impl Notifier {
     /// events for the UI: `Event::ResetDetected` (reset card) and `Event::Alert` (only for
     /// alerts allowed on screen right now).
     pub fn process(&mut self, input: &AlertInput<'_>, state: &mut PersistedState) -> Vec<Event> {
+        self.process_keyed(input, state, None)
+    }
+
+    /// [`Notifier::process`] for the account shown for a usage pool that other accounts read too
+    /// (`pool_key` = `Reading::pool_key`): detectors, baselines and `alerts_sent` are kept per
+    /// pool, so a crossing, forecast or reset of the shared usage is raised once whichever of its
+    /// accounts read it. Alerts and events carry this account's id and name.
+    pub fn process_pooled(
+        &mut self,
+        input: &AlertInput<'_>,
+        state: &mut PersistedState,
+        pool_key: &str,
+    ) -> Vec<Event> {
+        self.process_keyed(input, state, Some(pool_key))
+    }
+
+    fn process_keyed(
+        &mut self,
+        input: &AlertInput<'_>,
+        state: &mut PersistedState,
+        pool_key: Option<&str>,
+    ) -> Vec<Event> {
+        let real_id = input.reading.account_id.clone();
+        let name = self.display_name(input.reading);
+        let keyed = |r: &Reading, key: &str| Reading {
+            account_id: format!("pool:{key}"),
+            ..r.clone()
+        };
+        if let Some(key) = pool_key {
+            move_sent_to_pool(state, &real_id, key);
+        }
+        let (pooled, pooled_prev) = match pool_key {
+            Some(key) => (
+                Some(keyed(input.reading, key)),
+                input.previous.map(|p| keyed(p, key)),
+            ),
+            None => (None, None),
+        };
         let AlertInput {
             previous,
             reading,
@@ -209,15 +265,18 @@ impl Notifier {
             desktop,
             now,
         } = *input;
+        let (reading, previous) = match &pooled {
+            Some(r) => (r, pooled_prev.as_ref()),
+            None => (reading, previous),
+        };
         let lang = settings.lang();
-        let name = self.display_name(reading);
         let mut events = Vec::new();
         let mut raised: Vec<Alert> = Vec::new();
 
         for ev in self.resets.observe(reading, now) {
             if settings.reset_cards && on_screen_allowed(false, desktop, settings) {
                 events.push(Event::ResetDetected {
-                    account_id: ev.account_id.clone(),
+                    account_id: real_id.clone(),
                     window_id: ev.window_id.clone(),
                     used_percent: ev.used_percent,
                     next_reset_at: ev.next_reset_at,
@@ -270,7 +329,8 @@ impl Notifier {
         }
 
         let mut jobs = Vec::with_capacity(raised.len());
-        for alert in raised {
+        for mut alert in raised {
+            alert.account_id.clone_from(&real_id);
             let screen = on_screen_allowed(alert.kind == AlertKind::Critical, desktop, settings);
             if screen {
                 events.push(Event::Alert(alert.clone()));
@@ -536,6 +596,26 @@ fn previous_baseline(
         return None;
     }
     p.window(&w.id)?.used_percent.filter(|u| u.is_finite())
+}
+
+/// An account whose reading now carries a pool key: its alerts already sent move to the pool's
+/// bookkeeping (kept when the pool already has the same entry), so updating never repeats an
+/// alert. Pool entries are pruned like any other ([`ALERTS_SENT_KEEP_SECS`]).
+fn move_sent_to_pool(state: &mut PersistedState, account: &str, key: &str) {
+    let prefix = format!("{account}/");
+    let moved: Vec<(String, i64)> = state
+        .alerts_sent
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    for (k, sent) in moved {
+        state.alerts_sent.remove(&k);
+        state
+            .alerts_sent
+            .entry(format!("pool:{key}/{}", &k[prefix.len()..]))
+            .or_insert(sent);
+    }
 }
 
 fn sent_prefix(account: &str, window: &str, tag: &str) -> String {

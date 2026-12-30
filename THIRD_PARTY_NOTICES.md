@@ -8,6 +8,7 @@ third-party work. Each licence text follows in full.
 | T3 Code (T3 Tools Inc.) | The settings window, notch and toasts reproduce its dark and light appearance (colour tokens, sizes, component shapes). No code is copied. | MIT | — |
 | Inter 4.001 (The Inter Project Authors) | The interface typeface, embedded in `codenotch.exe` | SIL Open Font License 1.1 | `crates/ui-kit/assets/fonts/` (`InterVariable.ttf`, `OFL.txt`) |
 | Lucide 1.43.0 (Lucide Icons and Contributors; some icons from Feather, Cole Bemis) | 15 interface icons, embedded unmodified | ISC (Feather-derived icons: MIT) | `crates/ui-kit/assets/icons/` (`LICENSE-LUCIDE`) |
+| Tabler Icons 3.64.0 (Paweł Kuna) | 1 interface icon (`grip-vertical`, the account rows' drag handle), embedded with its six stroked dots redrawn as the same discs filled | MIT | `crates/ui-kit/assets/icons/` (`LICENSE-TABLER`) |
 | GPUI 0.2.2 (Zed Industries) | UI framework, vendored with CodeNotch changes (ClearType text, pixel-snapped SVGs), listed in `vendor/gpui/CODENOTCH.md` | Apache License 2.0 | `vendor/gpui/` (`LICENSE-APACHE`) |
 | lobe-icons (LobeHub) | Provider marks | MIT | `crates/ui-notch/assets/glyphs/NOTICE.md` |
 
@@ -172,6 +173,34 @@ airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circl
 The MIT License (MIT) (for the icons listed above)
 
 Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## Tabler Icons — MIT License
+
+```
+MIT License
+
+Copyright (c) 2020-2026 Paweł Kuna
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

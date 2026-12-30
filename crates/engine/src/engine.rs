@@ -25,6 +25,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod remote;
+#[cfg(test)]
+mod remote_tests;
 mod teams;
 
 /// Reading error while an account's previous fetch thread is stuck (English key, see `FR`).
@@ -76,6 +79,17 @@ pub(crate) enum Msg {
     Teams {
         generation: u64,
         report: teams::Report,
+    },
+    /// A remote machine's read round ended (see `remote`).
+    Remote {
+        id: String,
+        generation: u64,
+        done: Box<remote::RoundDone>,
+    },
+    /// A remote connection test ended.
+    RemoteTest {
+        generation: u64,
+        result: Box<Result<codenotch_core::RemoteTestReport, codenotch_core::RemoteErrorKind>>,
     },
 }
 
@@ -136,6 +150,8 @@ pub(crate) struct Engine {
     config_load_failed: bool,
     /// Teams sync: decisions and the link to its worker (see `teams`).
     teams: teams::Teams,
+    /// Remote machines: schedule and status (see `remote`).
+    remote: remote::Remote,
 }
 
 /// Period forecast of every window of `reading` (local time for the profile). Readings without
@@ -154,6 +170,26 @@ fn fill_forecasts(
         } else {
             None
         };
+    }
+}
+
+/// The activity (busy / waiting) of an account whose usage another one shows counts for the
+/// shown ring: its sessions are added to the shown view (its own view keeps them too).
+pub(crate) fn merge_shared_activity(views: &mut [AccountView], notch_hidden: &[String]) {
+    let shared = codenotch_core::pool::shared_pools_hidden(views, notch_hidden);
+    for (hidden, shown) in shared {
+        let Some(h) = views.iter().find(|v| v.account.id == hidden) else {
+            continue;
+        };
+        let (activity, sessions) = (h.activity, h.sessions.clone());
+        if let Some(s) = views.iter_mut().find(|v| v.account.id == shown) {
+            s.activity = ActivityState::aggregate([s.activity, activity]);
+            for session in sessions {
+                if !s.sessions.iter().any(|x| x.id == session.id) {
+                    s.sessions.push(session);
+                }
+            }
+        }
     }
 }
 
@@ -223,7 +259,15 @@ impl Engine {
 
         let started = Instant::now();
         let config_load_failed = opts.storage_error.is_some();
+        let remote = match opts.remote_transport.clone() {
+            Some(t) => remote::Remote::new(t, false),
+            None => remote::Remote::new(
+                Arc::new(codenotch_analytics::remote::SshTransport::new(&opts.env)),
+                !codenotch_analytics::remote::spawn_allowed(&opts.env),
+            ),
+        };
         let mut engine = Engine {
+            remote,
             analytics_next: tuning.analytics_delay.map(|d| started + d),
             updater: None,
             updater_settings: (
@@ -270,6 +314,8 @@ impl Engine {
             teams: teams::Teams::new(now),
         };
         engine.restore_schedules(now);
+        engine.remote.merge_key = remote::merge_key(&engine.snap.config);
+        engine.remote_sync_config();
         engine.refresh_forecasts(now);
         if engine.tuning.activity {
             engine.start_activity();
@@ -351,6 +397,7 @@ impl Engine {
                 self.analytics_running = false;
                 match result {
                     Ok(report) => {
+                        self.remote_from_report(&report);
                         self.teams_observe_usage(report.hourly.clone());
                         self.snap.analytics = Some(crate::summary_from_report(&report));
                         if let Ok(mut slot) = self.analytics_shared.lock() {
@@ -371,6 +418,8 @@ impl Engine {
                         ));
                     }
                 }
+                // The remote reads wait for the first local figures.
+                self.remote_after_first_local();
                 if std::mem::take(&mut self.analytics_rerun) {
                     self.start_analytics(AnalyticsWhy::Queued);
                 }
@@ -388,11 +437,18 @@ impl Engine {
                 self.notifier.set_toast(sink);
             }
             Msg::Teams { generation, report } => self.on_teams(generation, report),
+            Msg::Remote {
+                id,
+                generation,
+                done,
+            } => self.on_remote(&id, generation, *done),
+            Msg::RemoteTest { generation, result } => self.on_remote_test(generation, *result),
         }
         true
     }
 
     fn shutdown(&mut self) {
+        self.remote_shutdown();
         self.teams_shutdown();
         self.sync_all_schedules();
         self.maybe_save(true);
@@ -600,6 +656,11 @@ impl Engine {
             return;
         };
         reading.account_id = account.id.clone();
+        // A failure proves nothing about a shared pool: keep the relation it had.
+        codenotch_core::pool::keep_pool_key(
+            self.snap.account(id).and_then(|v| v.reading.as_ref()),
+            &mut reading,
+        );
         let active = self.claude_active();
         if let (Some(policy), Some(s)) = (self.policy(&account, active), self.sched.get_mut(id)) {
             schedule::on_result(s, &policy, &reading, now);
@@ -636,6 +697,10 @@ impl Engine {
             .account_mut(id)
             .and_then(|v| v.reading.replace(reading.clone()));
 
+        // An account whose usage another account shows (same pool, see codenotch_core::pool)
+        // raises nothing and is not sent to Teams: the shown one does, once.
+        let hidden = self.snap.shared_pools().contains_key(id);
+
         // Alerts (every reading, including stale / error / signed out).
         let history = self.recent.get(id).map(Vec::as_slice).unwrap_or(&[]);
         let input = AlertInput {
@@ -646,9 +711,20 @@ impl Engine {
             desktop: self.desktop,
             now,
         };
-        let events = self.notifier.process(&input, &mut self.state);
+        let pool = reading
+            .pool_key
+            .as_deref()
+            .filter(|k| codenotch_core::pool::preferred_provider(k).is_some())
+            .filter(|_| codenotch_core::pool::can_share(&reading.provider));
+        let events = match (hidden, pool) {
+            (true, _) => Vec::new(),
+            (false, Some(key)) => self.notifier.process_pooled(&input, &mut self.state, key),
+            (false, None) => self.notifier.process(&input, &mut self.state),
+        };
 
-        self.teams_observe_reading(&reading);
+        if !hidden {
+            self.teams_observe_reading(&reading);
+        }
         self.state.readings.insert(id.to_string(), reading);
         self.sync_schedule(id);
         self.state_dirty = true;
@@ -703,6 +779,7 @@ impl Engine {
             self.analytics_next = Some(instant + self.tuning.analytics_every);
             self.start_analytics(AnalyticsWhy::Scheduled);
         }
+        self.remote_tick(now);
         if instant >= self.forecast_next {
             self.forecast_next = instant + FORECAST_EVERY;
             self.refresh_forecasts(now);
@@ -720,11 +797,13 @@ impl Engine {
     }
 
     /// The provider's usual hour-of-week activity from the analytics fact table (Claude and
-    /// Codex only; `None` without enough activity).
+    /// Codex only; `None` without enough activity). Counts this PC and the remote machines set
+    /// to the same plans (their usage draws on the same limits), not the others.
     fn profile_for(&self, provider: &ProviderKind) -> Option<ActivityProfile> {
         let detail = &self.snap.analytics.as_ref()?.detail;
-        let grid =
-            detail.week_hour_tokens(&codenotch_core::UsageFilter::provider(provider.clone()));
+        let filter = codenotch_core::UsageFilter::provider(provider.clone())
+            .on_machines(remote::plan_machines(&self.snap.config));
+        let grid = detail.week_hour_tokens(&filter);
         ActivityProfile::from_week_hour(&grid)
     }
 
@@ -788,8 +867,10 @@ impl Engine {
                 _ => None,
             };
         }
+        merge_shared_activity(&mut views, &self.snap.config.settings.hidden_accounts);
         self.snap.accounts = views;
         self.snap.now = now;
+        self.snap.remote = self.remote.statuses(&self.snap.config);
         self.sync_updater_idle();
         let changed = match &self.last_published {
             Some(last) => {
@@ -915,6 +996,13 @@ impl Engine {
             self.updater_settings = wanted;
         }
         self.teams_refresh();
+        self.remote_sync_config();
+        // Machines enabled / disabled / removed or set to other plans: merge again.
+        let key = remote::merge_key(&self.snap.config);
+        if key != self.remote.merge_key {
+            self.remote.merge_key = key;
+            self.start_analytics(AnalyticsWhy::Remote);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1003,7 +1091,13 @@ impl Engine {
                 placement.y = 0.5;
                 self.save_config();
             }
-            Command::RefreshAnalytics => self.start_analytics(AnalyticsWhy::Requested),
+            Command::RefreshAnalytics => {
+                self.start_analytics(AnalyticsWhy::Requested);
+                self.remote_refresh_all();
+            }
+            command @ (Command::TestRemoteMachine { .. } | Command::RemoveRemoteMachine(_)) => {
+                self.remote_command(command)
+            }
             Command::DesktopState { fullscreen, game } => {
                 self.snap.fullscreen = fullscreen;
                 self.snap.game_mode = game;
@@ -1391,7 +1485,9 @@ impl Engine {
     /// Refresh button, period change); a config save never starts one by itself.
     fn start_analytics(&mut self, why: AnalyticsWhy) {
         if self.analytics_running {
-            if why == AnalyticsWhy::Requested && !self.analytics_rerun {
+            if matches!(why, AnalyticsWhy::Requested | AnalyticsWhy::Remote)
+                && !self.analytics_rerun
+            {
                 self.analytics_rerun = true;
                 log::debug!("analytics: requested by UI while running, queued once");
             } else {
@@ -1516,6 +1612,8 @@ enum AnalyticsWhy {
     Scheduled,
     Requested,
     Queued,
+    /// A remote read brought new usage, or the merged machines changed.
+    Remote,
 }
 
 impl AnalyticsWhy {
@@ -1524,6 +1622,7 @@ impl AnalyticsWhy {
             AnalyticsWhy::Scheduled => "scheduled",
             AnalyticsWhy::Requested => "requested by UI",
             AnalyticsWhy::Queued => "UI request queued during the previous run",
+            AnalyticsWhy::Remote => "remote machines changed",
         }
     }
 }
@@ -1554,7 +1653,8 @@ pub(crate) fn keep_engine_owned(
     }
 }
 
-/// Reject configs the engine cannot work with (the UI keeps its edit).
+/// Reject configs the engine cannot work with (the UI keeps its edit). Remote machine ids
+/// name files: they must be safe and distinct (the host is checked again before ssh runs).
 pub(crate) fn validate(config: &Config) -> Result<(), &'static str> {
     let mut seen = HashSet::new();
     for a in &config.accounts {
@@ -1563,6 +1663,15 @@ pub(crate) fn validate(config: &Config) -> Result<(), &'static str> {
         }
         if !seen.insert(a.id.as_str()) {
             return Err("Settings not saved: two accounts share the same id.");
+        }
+    }
+    let mut machines = HashSet::new();
+    for m in &config.settings.remote_machines {
+        if !codenotch_core::is_safe_remote_id(&m.id) {
+            return Err("Settings not saved: a remote machine has an invalid id.");
+        }
+        if !machines.insert(m.id.as_str()) {
+            return Err("Settings not saved: two remote machines share the same id.");
         }
     }
     Ok(())
@@ -1593,6 +1702,7 @@ mod gate_tests {
                 ..Tuning::default()
             },
             update: crate::UpdateOptions::default(),
+            remote_transport: None,
         };
         let (sink, events) = EventSink::channel();
         let (tx, rx) = std::sync::mpsc::channel();

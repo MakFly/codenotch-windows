@@ -42,13 +42,16 @@ pub static FR: &[(&str, &str)] = &[
     ("Live read failed ({e})", "Échec de la lecture en direct ({e})"),
     ("Live read failed (HTTP {code})", "Échec de la lecture en direct (HTTP {code})"),
     // --- Cursor ---
-    ("Sign in to Cursor (the editor) to see usage.", "Connectez-vous à Cursor (l'éditeur) pour voir votre consommation."),
+    (
+        "Sign in to Cursor / Grok Build (the desktop app) to see usage.",
+        "Connectez-vous à Cursor / Grok Build (l'application de bureau) pour voir votre consommation.",
+    ),
     ("Cursor session was rejected — sign in again in the editor", "Session Cursor refusée — reconnectez-vous dans l'éditeur"),
     ("Cursor is rate limiting; the last reading stands", "Cursor limite les requêtes ; le dernier relevé est conservé"),
     ("Cursor answered with unreadable JSON", "Cursor a répondu avec un JSON illisible"),
     (
-        "Cursor's saved session could not be decrypted — reopen Cursor, or sign in again",
-        "La session Cursor enregistrée n'a pas pu être déchiffrée — rouvrez Cursor ou reconnectez-vous",
+        "The saved Cursor / Grok Build session could not be decrypted — reopen the app, or sign in again",
+        "La session Cursor / Grok Build enregistrée n'a pas pu être déchiffrée — rouvrez l'application ou reconnectez-vous",
     ),
     ("Unlimited on the {plan} plan — nothing to meter", "Illimité avec l'offre {plan} — rien à mesurer"),
     ("The {plan} plan has nothing for Cursor to meter yet", "L'offre {plan} n'a encore rien que Cursor puisse mesurer"),

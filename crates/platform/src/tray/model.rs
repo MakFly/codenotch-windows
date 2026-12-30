@@ -57,12 +57,15 @@ fn item(id: &str, text: String) -> MenuEntry {
 }
 
 /// Accounts listed in the tray: enabled, in provider order (including ones hidden from the
-/// notch), minus those whose provider is not installed.
+/// notch), minus those whose provider is not installed and those whose usage another account
+/// already shows (same pool, `Snapshot::shared_pools`).
 pub fn tray_accounts(snapshot: &Snapshot) -> Vec<&AccountView> {
+    let shared = snapshot.shared_pools();
     snapshot
         .config
         .ordered_accounts()
         .into_iter()
+        .filter(|a| !shared.contains_key(&a.id))
         .filter_map(|a| snapshot.account(&a.id))
         .filter(|v| {
             !matches!(
@@ -73,14 +76,10 @@ pub fn tray_accounts(snapshot: &Snapshot) -> Vec<&AccountView> {
         .collect()
 }
 
-/// Display name of an account: its own name, else the provider's.
-pub fn account_label(view: &AccountView) -> &str {
-    let name = view.account.name.trim();
-    if name.is_empty() {
-        view.account.provider.display_name()
-    } else {
-        name
-    }
+/// Display name of an account: its own name, else the provider's ("Grok Build" for the unified
+/// pool while the account keeps its default name, see `codenotch_core::pool::shown_name`).
+pub fn account_label(view: &AccountView) -> String {
+    codenotch_core::pool::shown_name(&view.account, view.reading.as_ref())
 }
 
 /// The whole menu, top to bottom. The game-mode check mark follows the config switch only
@@ -299,6 +298,42 @@ mod tests {
         assert!(!listed.contains(&ids::QODER));
         assert!(!listed.contains(&ids::OPENCODE));
         assert!(listed.contains(&ids::CLAUDE));
+    }
+
+    /// The demo's Grok and Cursor accounts reading one unified pool.
+    fn unify(snap: &mut codenotch_core::Snapshot) {
+        use codenotch_core::model::{LimitWindow, Reading, WindowKind};
+        for id in [
+            codenotch_core::demo::ids::GROK,
+            codenotch_core::demo::ids::CURSOR,
+        ] {
+            let account = snap.config.account(id).unwrap().clone();
+            let mut r = Reading::fresh(
+                &account,
+                snap.now,
+                vec![LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly).used(40.0)],
+            );
+            r.headline_window = Some("credits".into());
+            r.pool_key = Some("xs-00112233aabbccdd".into());
+            snap.account_mut(id).unwrap().reading = Some(r);
+        }
+    }
+
+    #[test]
+    fn a_shared_pool_is_listed_once_as_grok_build() {
+        let mut snap = Snapshot::demo_at(NOW);
+        unify(&mut snap);
+        let listed: Vec<&str> = tray_accounts(&snap)
+            .iter()
+            .map(|v| v.account.id.as_str())
+            .collect();
+        assert!(listed.contains(&ids::GROK) && !listed.contains(&ids::CURSOR));
+        let grok = snap.account(ids::GROK).unwrap();
+        assert_eq!(account_label(grok), "Grok Build");
+        snap.config
+            .accounts
+            .retain(|a| a.id == ids::GROK || a.id == ids::CURSOR);
+        assert_eq!(tooltip_text(&snap), "CodeNotch — Grok Build 40%");
     }
 
     #[test]

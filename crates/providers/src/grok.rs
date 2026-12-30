@@ -1,6 +1,14 @@
 //! Grok: `~\.grok\auth.json` entries minted by `https://auth.x.ai` only, the
 //! CLI billing endpoint, renewal by running `grok models` hidden.
+//!
+//! Grok Build CLI 2.x also writes `"cursor::session": {"key": "<Cursor JWT>"}`. With it, the
+//! account shows (see [`crate::grok_build`]): (a) the weekly X Subscription pool when the account
+//! is unified; (b) not unified with a legacy `auth.x.ai` entry: that SuperGrok meter as before;
+//! (c) not unified without one: the Cursor plan's monthly usage of that session; (d) Cursor
+//! session refused: the legacy entry if any, else signed out. Without `cursor::session` nothing
+//! changes. The hidden `grok models` renewal runs for legacy entries only.
 
+use crate::grok_build::{self, Credential, CursorJwt, Lookup, Secret};
 use crate::util::{
     self, carry_or, first_file, num, path_dirs, rfc3339_secs, set_flags, short, split_camel, text,
     RenewState,
@@ -19,6 +27,8 @@ use std::time::Duration;
 pub const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 /// The only issuer whose sessions are ever sent.
 pub const TRUSTED_ISSUER: &str = "https://auth.x.ai";
+/// Map key of the Grok Build CLI 2.x session (a Cursor JWT).
+pub(crate) const CURSOR_SESSION_KEY: &str = "cursor::session";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) const NOTE_SIGNED_OUT: &str =
@@ -27,6 +37,7 @@ pub(crate) const NOTE_REJECTED: &str = "Grok session was rejected — run grok l
 pub(crate) const NOTE_RATE_LIMITED: &str = "Grok is rate limiting; the last reading stands";
 pub(crate) const NOTE_NOTHING_METERED: &str = "Grok has nothing metered on this account yet";
 pub(crate) const NOTE_NO_CONFIG: &str = "Grok returned no billing config";
+pub(crate) const VIA_CURSOR_PLAN: &str = "Cursor plan via Grok CLI";
 
 /// A trusted Grok session. `Debug` hides the key.
 pub(crate) struct GrokCreds {
@@ -78,6 +89,18 @@ pub(crate) fn pick_creds(body: &str, now: i64) -> Option<GrokCreds> {
         Some(i) => Some(trusted.swap_remove(i)),
         None => trusted.into_iter().next(),
     }
+}
+
+/// The Grok Build CLI 2.x session (`cursor::session`), when it is a Cursor token (a JWT naming
+/// another issuer is never sent).
+pub(crate) fn pick_cursor_session(body: &str) -> Option<CursorJwt> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    let key = text(root.get(CURSOR_SESSION_KEY)?.get("key"))?;
+    let jwt = CursorJwt::parse(&key, false);
+    if jwt.is_none() {
+        log::warn!("grok: the cursor::session entry is not a Cursor session; it is not sent");
+    }
+    jwt
 }
 
 fn read_creds(dir: &Path, now: i64) -> Option<GrokCreds> {
@@ -290,6 +313,106 @@ impl GrokProvider {
         if !dir.join("auth.json").is_file() {
             return Reading::not_installed(account, now);
         }
+        let body = std::fs::read_to_string(dir.join("auth.json")).unwrap_or_default();
+        let Some(jwt) = pick_cursor_session(&body) else {
+            return self.legacy(account, ctx, &dir);
+        };
+        let has_legacy = pick_creds(&body, now).is_some();
+        match grok_build::bridge().read(&*ctx.http, &jwt, now) {
+            // (a)
+            Lookup::Unified(pool) => {
+                grok_build::pool_reading(account, now, pool, ctx.settings.lang())
+            }
+            // (b)
+            Lookup::NotUnified { .. } if has_legacy => self.legacy(account, ctx, &dir),
+            // (c)
+            Lookup::NotUnified { plan } => self.cursor_plan(account, ctx, &jwt, plan),
+            // (d)
+            Lookup::Rejected | Lookup::SignInAgain if has_legacy => self.legacy(account, ctx, &dir),
+            Lookup::Rejected | Lookup::SignInAgain => {
+                Reading::with_status(account, now, ReadingStatus::SignedOut, NOTE_SIGNED_OUT)
+            }
+            Lookup::RateLimited { until } => carry_or(
+                account,
+                ctx,
+                ReadingStatus::RateLimited { until: Some(until) },
+                Some(NOTE_RATE_LIMITED.into()),
+                Some("HTTP 429".into()),
+            ),
+            Lookup::Failed(msg) => carry_or(
+                account,
+                ctx,
+                ReadingStatus::Error,
+                Some(msg.clone()),
+                Some(msg),
+            ),
+        }
+    }
+
+    /// Case (c): the Cursor plan's monthly usage of the CLI's session (the windows the desktop
+    /// app's reading has, so both show one ring keyed by the plan).
+    fn cursor_plan(
+        &self,
+        account: &Account,
+        ctx: &FetchContext,
+        jwt: &CursorJwt,
+        plan: Option<String>,
+    ) -> Reading {
+        let now = ctx.now;
+        let mut r = match grok_build::bridge().period_usage(&*ctx.http, jwt, now) {
+            Ok(w) if w.is_empty() => {
+                Reading::with_status(account, now, ReadingStatus::Empty, NOTE_NOTHING_METERED)
+            }
+            Ok(w) => {
+                let mut r = Reading::fresh(account, now, w);
+                r.headline_window = r.window("included").map(|w| w.id.clone());
+                let via = crate::i18n::t(ctx.settings.lang(), VIA_CURSOR_PLAN);
+                r.note = Some(match &plan {
+                    Some(p) => format!("{p} · {via}"),
+                    None => via.to_string(),
+                });
+                r
+            }
+            Err(Lookup::Rejected) => {
+                return Reading::with_status(
+                    account,
+                    now,
+                    ReadingStatus::SignedOut,
+                    NOTE_SIGNED_OUT,
+                )
+            }
+            Err(Lookup::RateLimited { until }) => {
+                return carry_or(
+                    account,
+                    ctx,
+                    ReadingStatus::RateLimited { until: Some(until) },
+                    Some(NOTE_RATE_LIMITED.into()),
+                    Some("HTTP 429".into()),
+                )
+            }
+            Err(other) => {
+                let msg = match other {
+                    Lookup::Failed(m) => m,
+                    _ => "Cursor plan could not be read".into(),
+                };
+                return carry_or(
+                    account,
+                    ctx,
+                    ReadingStatus::Error,
+                    Some(msg.clone()),
+                    Some(msg),
+                );
+            }
+        };
+        r.plan = plan;
+        r.pool_key = jwt.plan_key();
+        r
+    }
+
+    /// The legacy `auth.x.ai` session and its SuperGrok meter (behaviour of 0.3).
+    fn legacy(&self, account: &Account, ctx: &FetchContext, dir: &Path) -> Reading {
+        let now = ctx.now;
+        let dir = dir.to_path_buf();
         let Some(mut creds) = read_creds(&dir, now) else {
             return Reading::with_status(account, now, ReadingStatus::SignedOut, NOTE_SIGNED_OUT);
         };
@@ -300,11 +423,11 @@ impl GrokProvider {
         }
         // An expired session is still sent: only the endpoint can decide.
         let req = HttpRequest::get(GROK_BILLING_URL)
-            .bearer(&creds.key)
             .header("X-XAI-Token-Auth", "xai-grok-cli")
             .header("Accept", "application/json")
             .timeout(REQUEST_TIMEOUT);
-        let mut r = match ctx.http.send(&req) {
+        let key = Secret::new(creds.key.clone());
+        let mut r = match grok_build::send(&*ctx.http, Credential::XaiBearer(&key), req) {
             Err(err) => {
                 let msg = short(&err.to_string());
                 carry_or(

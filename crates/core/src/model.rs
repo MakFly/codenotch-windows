@@ -196,7 +196,7 @@ impl ProviderKind {
         match self {
             Self::Claude => "Sign in to Claude Code to see usage.",
             Self::Codex => "Sign in to Codex to see usage.",
-            Self::Cursor => "Sign in to Cursor to see usage.",
+            Self::Cursor => "Sign in to Cursor / Grok Build to see usage.",
             Self::Grok => "Run grok login to see usage.",
             Self::Copilot => "Run gh auth login to see usage.",
             Self::OpenCode => "Run opencode auth login to see usage.",
@@ -414,6 +414,11 @@ pub struct Reading {
     /// Explicit weekly window id. `None` = use [`ProviderKind::weekly_candidates`].
     #[serde(default)]
     pub weekly_window: Option<String>,
+    /// Opaque key of the usage pool this reading measures, when another account may read the
+    /// very same pool (see [`crate::pool`]): a hash of the account subject and the pool kind,
+    /// never an e-mail or a token. `None` = usage of this account alone. Never sent to Teams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_key: Option<String>,
 }
 
 impl Reading {
@@ -431,6 +436,7 @@ impl Reading {
             error: None,
             headline_window: None,
             weekly_window: None,
+            pool_key: None,
         }
     }
     /// Fresh reading with windows.
@@ -741,12 +747,23 @@ pub struct AnalyticsSummary {
     /// `Arc`. Empty for summaries from older versions or failed first runs.
     #[serde(default)]
     pub detail: crate::analytics::SharedDetail,
+    /// Usage per provider that draws on this PC's plans: this PC plus the remote machines set
+    /// to the same plans. `None` = the same as `per_provider` (no remote machine counted apart).
+    /// The plan comparison ("used vs paid") uses [`AnalyticsSummary::plan_usage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_per_provider: Option<Vec<ProviderUsage>>,
 }
 
 impl AnalyticsSummary {
     /// Every token has a price (costs are complete figures).
     pub fn fully_priced(&self) -> bool {
         self.unpriced_tokens == 0
+    }
+    /// Per-provider usage to weigh against the plans (see `plan_per_provider`).
+    pub fn plan_usage(&self) -> &[ProviderUsage] {
+        self.plan_per_provider
+            .as_deref()
+            .unwrap_or(&self.per_provider)
     }
 }
 
@@ -1020,6 +1037,10 @@ pub struct Snapshot {
     pub notch_hidden: bool,
     /// Teams sync status ([`TeamsState::Off`] unless the user turned it on).
     pub teams: TeamsStatus,
+    /// One status per configured remote machine (`settings.remoteMachines` order).
+    pub remote: Vec<crate::remote::RemoteStatus>,
+    /// The last connection test (`Command::TestRemoteMachine`); `None` before any.
+    pub remote_test: Option<crate::remote::RemoteTest>,
 }
 
 impl Snapshot {
@@ -1045,6 +1066,8 @@ impl Snapshot {
             secrets: SecretsPresent::default(),
             notch_hidden: false,
             teams: TeamsStatus::default(),
+            remote: Vec::new(),
+            remote_test: None,
         }
     }
     pub fn settings(&self) -> &Settings {
@@ -1059,11 +1082,15 @@ impl Snapshot {
     pub fn account_mut(&mut self, id: &str) -> Option<&mut AccountView> {
         self.accounts.iter_mut().find(|v| v.account.id == id)
     }
-    /// Enabled, not hidden, not "not installed", in provider order: one notch cell each.
+    /// Enabled, not hidden, not "not installed", in provider order: one notch cell each. An
+    /// account whose usage another account already shows ([`Snapshot::shared_pools`]) has no
+    /// cell of its own.
     pub fn notch_accounts(&self) -> Vec<&AccountView> {
+        let shared = self.shared_pools();
         self.config
             .notch_accounts()
             .into_iter()
+            .filter(|a| !shared.contains_key(&a.id))
             .filter_map(|a| self.account(&a.id))
             .filter(|v| {
                 !matches!(
@@ -1072,6 +1099,11 @@ impl Snapshot {
                 )
             })
             .collect()
+    }
+    /// Accounts shown through another one because both read the same usage pool: hidden
+    /// account id → id of the account shown in its place (see [`crate::pool::shared_pools`]).
+    pub fn shared_pools(&self) -> std::collections::BTreeMap<String, String> {
+        crate::pool::shared_pools_hidden(&self.accounts, &self.config.settings.hidden_accounts)
     }
     /// Highest headline percent across enabled accounts.
     pub fn worst_percent(&self) -> Option<f64> {
@@ -1166,6 +1198,15 @@ pub enum Command {
     },
     /// Teams: ask the server to erase this member's data.
     TeamsEraseServerData,
+    /// Remote machines: try `ssh_host` (connection, python version, transcript counts) without
+    /// saving anything. Progress and result in `Snapshot::remote_test`.
+    TestRemoteMachine {
+        ssh_host: String,
+    },
+    /// Remote machines: remove the machine with this id from the config AND delete its cache
+    /// file (the history read from it). The UI confirms first. Disabling it, or dropping it
+    /// from a saved config, keeps the file.
+    RemoveRemoteMachine(String),
     Quit,
 }
 

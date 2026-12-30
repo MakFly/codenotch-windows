@@ -12,7 +12,10 @@
 //!   - Codex: `primary` "Current session", `secondary` "Weekly limit" (labels follow the window
 //!     length), `spark`/`spark-secondary` (group "Spark"), `code-review`/`code-review-secondary`
 //!     (group "Code review").
-//!   - Grok: `credits` "Credits" (product name in `detail`; other products by wire name).
+//!   - Grok: `credits` "Credits" (product name in `detail`; other products by wire name). The
+//!     unified Grok Build pool ([`grok_build`]): `credits` "Weekly limit" (product shares in
+//!     `detail`) and `additional` "Additional usage"; a legacy Cursor plan read by the CLI:
+//!     `included`, `api`, `on_demand` (the desktop app's ids).
 //!   - Custom: as declared by the endpoint (see [`parse_custom_usage`]).
 //! * Percentages 0–100 used; unknown = `None`; never put a token in any `Reading` field or log.
 //! * 429 → `ReadingStatus::RateLimited { until }` (Retry-After via `HttpResponse::retry_after_secs`).
@@ -26,10 +29,13 @@ mod claude;
 mod codex;
 mod custom;
 mod grok;
+pub mod grok_build;
 mod i18n;
 pub mod safe_storage;
 mod util;
 
+#[cfg(test)]
+mod grok_build_tests;
 #[cfg(test)]
 mod tests;
 
