@@ -1,12 +1,12 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "min_version": "0.1.0",
-  "published_at": "2026-11-30",
-  "notes": "Team sync, one-line installer, desktop UI refresh and a Paid vs used stats summary.",
-  "notes_url": "https://github.com/MakFly/codenotch-windows/releases/tag/v0.2.0",
+  "published_at": "2026-12-30",
+  "notes": "CodeNotch for Windows 0.3.0.",
+  "notes_url": "https://github.com/MakFly/codenotch-windows/releases/tag/v0.3.0",
   "windows_x64": {
-    "url": "https://github.com/MakFly/codenotch-windows/releases/download/v0.2.0/CodeNotch-0.2.0.zip",
-    "sha256": "8996fadb50979cc4d4db3ee23e2faabca609c66aba6251f2bf93e81a0daf4116",
-    "size": 7553325
+    "url": "https://github.com/MakFly/codenotch-windows/releases/download/v0.3.0/CodeNotch-0.3.0.zip",
+    "sha256": "44dac499d584f8b2d7fee714017a63205c4a690ea61f25d3860ab3a7246e1b8e",
+    "size": 7827161
   }
 }
