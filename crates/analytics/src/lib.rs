@@ -14,8 +14,16 @@
 //! (`AnalyticsSummary::detail`, see `codenotch_core::analytics`) over
 //! `fact_days(analyticsDays)` days (the period, the previous period and the 53-week heatmap).
 //!
+//! ## Remote machines
+//! [`remote`] reads the transcripts of other machines over SSH into one cache file per machine
+//! (`analytics-remote-<id>.json`); [`compute_report`] merges the caches of the enabled
+//! `settings.remoteMachines` (read-only, never re-read over the network here) with a `machine`
+//! dimension on every fact. Totals count every enabled machine; the plan comparison and the
+//! forecasts' activity profile only this PC and the machines set to the same plans; the hourly
+//! export below (Teams) only this PC.
+//!
 //! ## Hourly export
-//! [`AnalyticsReport::hourly`] sums usage per (UTC hour, scan root, provider, normalised model)
+//! [`AnalyticsReport::hourly`] (this PC only) sums usage per (UTC hour, scan root, provider, normalised model)
 //! over the last [`HOURLY_EXPORT_DAYS`] days, without projects or files; [`root_owners`] tells
 //! which enabled accounts each scan root belongs to. Teams sync builds on these two; the
 //! analytics page does not use them.
@@ -42,6 +50,7 @@ pub mod cache;
 pub mod index;
 pub mod parse;
 pub mod pricing;
+pub mod remote;
 pub mod report;
 
 use std::collections::HashMap;
@@ -56,7 +65,8 @@ pub use index::root_owners;
 pub use pricing::{normalize_model, PriceTable, Rates};
 pub use report::{
     compare_plan, hourly_usage, plan_price_eur, AnalyticsReport, CliUsage, DayReport, HourReport,
-    ModelReport, PlanComparison, ProjectReport, ReportStats, Usage,
+    MachineReport, ModelReport, PlanComparison, ProjectReport, RemoteCacheStats, RemoteSource,
+    ReportStats, Usage,
 };
 
 /// USD price per million tokens.
@@ -133,7 +143,35 @@ pub fn compute_report(
         }
     };
 
-    let mut report = report::build(&cache, &prices, config, plan_names, now, &chrono::Local);
+    // Remote machines: their caches as the remote reader left them (enabled machines only,
+    // first entry of a duplicated id).
+    let mut remote_caches: Vec<(&codenotch_core::RemoteMachine, remote::RemoteCache)> = Vec::new();
+    for m in config.settings.remote_machines.iter().filter(|m| m.enabled) {
+        if remote_caches.iter().any(|(r, _)| r.id == m.id) {
+            continue;
+        }
+        if let Some(path) = paths.remote_cache(&m.id) {
+            remote_caches.push((m, remote::RemoteCache::load(&path, &m.id)));
+        }
+    }
+    let remotes: Vec<RemoteSource<'_>> = remote_caches
+        .iter()
+        .map(|(m, c)| RemoteSource {
+            machine: &m.id,
+            same_plans: m.same_plans,
+            files: &c.files,
+        })
+        .collect();
+
+    let mut report = report::build_with(
+        &cache,
+        &remotes,
+        &prices,
+        config,
+        plan_names,
+        now,
+        &chrono::Local,
+    );
     report.stats = ReportStats {
         files: stats.files,
         files_read: stats.files_read,
@@ -143,7 +181,18 @@ pub fn compute_report(
         read_errors: stats.errors,
         elapsed_ms: started.elapsed().as_millis() as u64,
         cache_saved,
+        remote_machines: remotes.len() as u32,
+        remote_files: remotes.iter().map(|r| r.files.len() as u32).sum(),
     };
+    report.remote_caches = remote_caches
+        .iter()
+        .map(|(m, c)| RemoteCacheStats {
+            machine: m.id.clone(),
+            last_ok_at: c.last_ok_at,
+            sessions: c.sessions(),
+            skipped_zst: c.skipped_zst,
+        })
+        .collect();
     log::info!(
         "analytics: {} files ({} read, {} KiB), {} models, {} ms",
         stats.files,
@@ -341,6 +390,63 @@ mod tests {
         let output: u64 = rows.iter().map(|h| h.tokens.output).sum();
         assert_eq!((input, output), (123, 13));
         assert_eq!(r.total.tokens.input, 123);
+    }
+
+    #[test]
+    fn enabled_remote_caches_are_merged_and_never_exported() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let env = Env::for_test(dir.path());
+        let paths = Paths::at(dir.path().join("data"));
+        let now = codenotch_core::now_secs();
+        let hour = now - now.rem_euclid(3600) - 3600;
+        let iso = chrono::DateTime::from_timestamp(hour + 60, 0)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default();
+        let session = env
+            .home_path(".claude")
+            .join("projects")
+            .join("p")
+            .join("s.jsonl");
+        write(&session, &claude("m1", &iso, "claude-opus-5-5", 1000));
+        let mut config = Config::default();
+        let mut on = codenotch_core::RemoteMachine::new("dev", "dev@box");
+        on.id = "m-on".into();
+        on.same_plans = false;
+        let mut off = codenotch_core::RemoteMachine::new("old", "old@box");
+        off.id = "m-off".into();
+        off.enabled = false;
+        config.settings.remote_machines = vec![on, off];
+        for (id, out) in [("m-on", 70u64), ("m-off", 5000)] {
+            let mut rc = remote::RemoteCache::new(id);
+            let mut e = cache::FileEntry::default();
+            e.add(
+                hour,
+                "claude:.claude",
+                "claude",
+                "claude-opus-5-5",
+                "/srv/x",
+                &cache::Tokens {
+                    output: out,
+                    ..Default::default()
+                },
+            );
+            rc.files.insert("claude:.claude/x/r.jsonl".into(), e);
+            rc.save(&paths.remote_cache(id).expect("id")).expect("save");
+        }
+        let r = compute_report(&config, &env, &paths, now, &HashMap::new()).expect("report");
+        assert_eq!(r.total.tokens.output, 1070, "enabled machine only");
+        assert_eq!((r.stats.remote_machines, r.stats.remote_files), (1, 1));
+        assert_eq!(r.summary.plan_usage()[0].tokens.output, 1000);
+        let exported: u64 = r.hourly.iter().map(|h| h.tokens.output).sum();
+        assert_eq!(exported, 1000, "remote usage is never in the Teams export");
+        assert!(r.hourly.iter().all(|h| !h.source.starts_with("claude:")));
+        let owners = root_owners(&config, &env);
+        assert!(owners.iter().all(|o| !o.source.starts_with("claude:")));
+        // The local cache file holds this PC's transcripts only.
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.analytics_cache()).expect("cache"))
+                .expect("json");
+        assert_eq!(v["files"].as_object().map(|f| f.len()), Some(1));
     }
 
     #[test]

@@ -4,13 +4,15 @@
 use crate::i18n::{t, tf};
 use codenotch_core::config::{
     Account, AntigravityLimit, AntigravityModel, ColorTransition, Config, Edge, NotchSize,
-    RemovedAccount, Settings, ShowMode, TaskbarMode, ThemeMode, UpdateMode, WeeklyRing,
+    RemoteMachine, RemovedAccount, Settings, ShowMode, SshHostError, TaskbarMode, ThemeMode,
+    UpdateMode, WeeklyRing,
 };
 use codenotch_core::format;
 use codenotch_core::model::{
     AccountView, AnalyticsSummary, ProviderKind, ReadingStatus, TeamsState, TeamsStatus,
     UpdateState,
 };
+use codenotch_core::remote::{RemoteState, RemoteStatus, RemoteTest, RemoteTestState};
 use codenotch_core::Lang;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -116,6 +118,26 @@ pub enum Edit {
         id: String,
         on: bool,
     },
+    /// Add a remote machine (Analytics over SSH); its host must be valid and not listed yet.
+    AddRemoteMachine(Box<RemoteMachine>),
+    /// A remote machine read (on) or not (off: figures hidden, its history kept).
+    RemoteMachineEnabled {
+        id: String,
+        on: bool,
+    },
+    /// "Same subscriptions as this PC" (`samePlans`).
+    RemoteMachineSamePlans {
+        id: String,
+        on: bool,
+    },
+    RenameRemoteMachine {
+        id: String,
+        name: String,
+    },
+    /// Drop a remote machine from the edited copy. The engine's `Command::RemoveRemoteMachine`
+    /// does the real removal (config and history file); this keeps a later save from adding it
+    /// back.
+    RemoveRemoteMachine(String),
 }
 
 /// Why an edit was not applied. `message()` is an English i18n key.
@@ -124,6 +146,9 @@ pub enum Refusal {
     LastNotchAccount,
     UnknownAccount,
     EmptyName,
+    UnknownMachine,
+    DuplicateMachine,
+    InvalidHost,
 }
 
 impl Refusal {
@@ -132,6 +157,9 @@ impl Refusal {
             Refusal::LastNotchAccount => "At least one provider stays on the notch",
             Refusal::UnknownAccount => "This account no longer exists",
             Refusal::EmptyName => "Enter a name",
+            Refusal::UnknownMachine => "This machine is no longer in the list",
+            Refusal::DuplicateMachine => "This machine is already in the list",
+            Refusal::InvalidHost => "Use an alias from ~/.ssh/config or user@host",
         }
     }
 }
@@ -252,6 +280,35 @@ pub fn apply(config: &mut Config, edit: &Edit) -> Result<(), Refusal> {
                     s.removed_accounts.remove(*index);
                 }
             }
+            Edit::AddRemoteMachine(m) => {
+                let host = m.ssh_host.trim();
+                if codenotch_core::validate_ssh_host(host).is_err() {
+                    return Err(Refusal::InvalidHost);
+                }
+                if host_listed(&s.remote_machines, host) {
+                    return Err(Refusal::DuplicateMachine);
+                }
+                if !s.remote_machines.iter().any(|x| x.id == m.id) {
+                    let mut m = (**m).clone();
+                    m.ssh_host = host.to_string();
+                    m.name = m.name.trim().to_string();
+                    s.remote_machines.push(m);
+                }
+            }
+            Edit::RemoteMachineEnabled { id, on } => {
+                remote_machine_mut(s, id)?.enabled = *on;
+            }
+            Edit::RemoteMachineSamePlans { id, on } => {
+                remote_machine_mut(s, id)?.same_plans = *on;
+            }
+            Edit::RenameRemoteMachine { id, name } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(Refusal::EmptyName);
+                }
+                remote_machine_mut(s, id)?.name = name.to_string();
+            }
+            Edit::RemoveRemoteMachine(id) => s.remote_machines.retain(|m| &m.id != id),
             Edit::AccountEnabled { .. }
             | Edit::RenameAccount { .. }
             | Edit::RemoveAccount(_)
@@ -315,6 +372,22 @@ pub fn apply(config: &mut Config, edit: &Edit) -> Result<(), Refusal> {
     }
     *config = next;
     Ok(())
+}
+
+/// The remote machine with this id, for an edit.
+fn remote_machine_mut<'a>(s: &'a mut Settings, id: &str) -> Result<&'a mut RemoteMachine, Refusal> {
+    s.remote_machines
+        .iter_mut()
+        .find(|m| m.id == id)
+        .ok_or(Refusal::UnknownMachine)
+}
+
+/// A machine with this SSH host is listed already (case and surrounding spaces ignored).
+pub fn host_listed(machines: &[RemoteMachine], host: &str) -> bool {
+    let host = host.trim();
+    machines
+        .iter()
+        .any(|m| m.ssh_host.trim().eq_ignore_ascii_case(host))
 }
 
 /// Apply an Accounts-page order: providers in the order they first appear in `ids` (the
@@ -1193,6 +1266,8 @@ pub fn account_rows_tz<Tz: chrono::TimeZone>(
     let mut accounts: Vec<&Account> = config.accounts.iter().collect();
     accounts.sort_by_key(|a| rank(&a.provider));
     let n = accounts.len();
+    // Both rows stay; the hidden one says whose ring shows its usage.
+    let shared = codenotch_core::pool::shared_pools_hidden(views, &config.settings.hidden_accounts);
     accounts
         .into_iter()
         .enumerate()
@@ -1203,8 +1278,16 @@ pub fn account_rows_tz<Tz: chrono::TimeZone>(
                 .and_then(|r| r.plan.clone())
                 .filter(|p| !p.trim().is_empty());
             let identity = identity_beside(&a.name, reading.and_then(|r| r.identity.as_deref()));
-            let (meter, note, tone) =
+            let (meter, mut note, mut tone) =
                 usage_of(lang, view, a.enabled, &config.settings, now, tz, clock24);
+            if let Some(shown) = shared.get(&a.id).and_then(|id| config.account(id)) {
+                let name = match shown.name.trim() {
+                    "" => shown.provider.display_name(),
+                    n => n,
+                };
+                note = tf(lang, "Same usage as {name}, shown once", &[("name", name)]);
+                tone = Tone::Muted;
+            }
             AccountRow {
                 id: a.id.clone(),
                 provider: a.provider.clone(),
@@ -1265,8 +1348,11 @@ pub fn accounts_heading_tz<Tz: chrono::TimeZone>(
         title: t(lang, "Accounts").to_string(),
         detail: None,
     };
+    // An account whose usage another one shows (same pool) is counted once, as the shown one.
+    let shared = codenotch_core::pool::shared_pools_hidden(views, &config.settings.hidden_accounts);
+    let counted = |a: &&Account| a.enabled && !shared.contains_key(&a.id);
     // An account already at its limit wins over any forecast (notch order when several).
-    let reached = config.accounts.iter().filter(|a| a.enabled).find_map(|a| {
+    let reached = config.accounts.iter().filter(counted).find_map(|a| {
         let r = views
             .iter()
             .find(|v| v.account.id == a.id)?
@@ -1303,7 +1389,7 @@ pub fn accounts_heading_tz<Tz: chrono::TimeZone>(
         config
             .accounts
             .iter()
-            .filter(|a| a.enabled)
+            .filter(counted)
             .filter_map(|a| {
                 let r = views
                     .iter()
@@ -1832,7 +1918,9 @@ fn provider_month(
     (month, list_price)
 }
 
-/// Per-provider comparison. `days` = analytics period.
+/// Per-provider comparison. `days` = analytics period. Usage of the machines that draw on
+/// these plans only (this PC and the remote machines set to the same plans, see
+/// `AnalyticsSummary::plan_usage`).
 pub fn comparisons(
     summary: &AnalyticsSummary,
     config: &Config,
@@ -1842,7 +1930,7 @@ pub fn comparisons(
     let days = f64::from(summary.days.max(1));
     let plans = plan_lines(config, views);
     summary
-        .per_provider
+        .plan_usage()
         .iter()
         .map(|p| {
             // Only a provider with usage data (Claude Code / Codex transcripts) has an
@@ -1946,7 +2034,7 @@ pub fn plans_model(
             continue;
         }
         let outcome = summary.map(|s| {
-            let usage = s.per_provider.iter().find(|p| p.provider == line.provider);
+            let usage = s.plan_usage().iter().find(|p| p.provider == line.provider);
             let (month, list_price) = provider_month(config, &lines, &line.provider);
             let days = f64::from(s.days.max(1));
             PlanOutcome {
@@ -2100,6 +2188,246 @@ pub fn notice_kind(text: &str) -> NoticeKind {
     } else {
         NoticeKind::Error
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote machines (Analytics page, "Machines" section)
+// ---------------------------------------------------------------------------------------------
+
+/// A whole count with grouped thousands: "1,234" (en) / "1 234" (fr, no-break space, as the
+/// amounts).
+pub fn count_text(lang: Lang, n: u64) -> String {
+    let digits = n.to_string();
+    let sep = if lang == Lang::Fr { "\u{a0}" } else { "," };
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3 * sep.len());
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "1 session" / "1,234 sessions".
+fn sessions_text(lang: Lang, n: u64) -> String {
+    let key = if n == 1 {
+        "{n} session"
+    } else {
+        "{n} sessions"
+    };
+    tf(lang, key, &[("n", &count_text(lang, n))])
+}
+
+/// One line under a machine's name: its text and colour family.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusLine {
+    pub text: String,
+    pub tone: Tone,
+}
+
+impl StatusLine {
+    fn new(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+}
+
+/// An engine message about a machine, `{host}` filled with its SSH host.
+pub fn remote_error_text(lang: Lang, kind: codenotch_core::RemoteErrorKind, host: &str) -> String {
+    codenotch_core::i18n::fill(kind.message(lang), &[("host", host)])
+}
+
+/// The status lines of a machine row: where its reading stands ("Reading…", "First read in
+/// progress…", "Read 3m ago · 1,234 sessions", or why the last read failed, in the warning tone,
+/// with "Figures from … kept." when an earlier read worked), then the compressed Codex sessions
+/// the machine could not read, if any. `status`: the engine's (`None` before the first
+/// snapshot that knows the machine).
+pub fn remote_status_lines(
+    lang: Lang,
+    machine: &RemoteMachine,
+    status: Option<&RemoteStatus>,
+    now: i64,
+) -> Vec<StatusLine> {
+    if !machine.enabled {
+        return vec![StatusLine::new(
+            t(
+                lang,
+                "Off: not read and left out of the figures. Its history stays on this PC.",
+            ),
+            Tone::Muted,
+        )];
+    }
+    let default = RemoteStatus::default();
+    let st = status.unwrap_or(&default);
+    let sessions = u64::from(st.sessions);
+    let mut lines = Vec::new();
+    match st.state {
+        RemoteState::Reading { more } if more || st.last_ok_at.is_none() => {
+            let mut text = t(lang, "First read in progress…").to_string();
+            if sessions > 0 {
+                text = tf(
+                    lang,
+                    "{text} · {sessions} so far",
+                    &[
+                        ("text", &text),
+                        ("sessions", &sessions_text(lang, sessions)),
+                    ],
+                );
+            }
+            lines.push(StatusLine::new(text, Tone::Muted));
+        }
+        RemoteState::Reading { .. } => {
+            lines.push(StatusLine::new(t(lang, "Reading…"), Tone::Muted));
+        }
+        RemoteState::Ok => {
+            let when = format::age(lang, st.last_ok_at.unwrap_or(now), now);
+            lines.push(StatusLine::new(
+                tf(
+                    lang,
+                    "Read {when} · {sessions}",
+                    &[
+                        ("when", &when),
+                        ("sessions", &sessions_text(lang, sessions)),
+                    ],
+                ),
+                Tone::Muted,
+            ));
+        }
+        RemoteState::Failed => {
+            let text = match st.error {
+                Some(kind) => remote_error_text(lang, kind, &machine.ssh_host),
+                None => t(lang, "The last read failed.").to_string(),
+            };
+            lines.push(StatusLine::new(text, Tone::Warn));
+            if let Some(at) = st.last_ok_at {
+                lines.push(StatusLine::new(
+                    tf(
+                        lang,
+                        "Figures from {when} kept.",
+                        &[("when", &format::age(lang, at, now))],
+                    ),
+                    Tone::Muted,
+                ));
+            }
+        }
+        RemoteState::Never => {
+            lines.push(StatusLine::new(
+                t(lang, "Waiting for the first read…"),
+                Tone::Muted,
+            ));
+        }
+    }
+    if st.skipped_zst > 0 {
+        let n = u64::from(st.skipped_zst);
+        let key = if n == 1 {
+            "1 compressed Codex session could not be read (it needs Python 3.14 or the zstd command on the machine)."
+        } else {
+            "{n} compressed Codex sessions could not be read (they need Python 3.14 or the zstd command on the machine)."
+        };
+        lines.push(StatusLine::new(
+            tf(lang, key, &[("n", &count_text(lang, n))]),
+            Tone::Warn,
+        ));
+    }
+    lines
+}
+
+/// "Read now" can start a read: the machine is on and no read is running.
+pub fn remote_can_read_now(machine: &RemoteMachine, status: Option<&RemoteStatus>) -> bool {
+    machine.enabled && !status.is_some_and(|s| matches!(s.state, RemoteState::Reading { .. }))
+}
+
+/// What the add row's SSH field holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostInput {
+    /// Nothing typed: Test and Add are disabled, no message.
+    Empty,
+    /// Not a valid SSH host: the message says why (an English i18n key).
+    Invalid(&'static str),
+    /// A machine with this host is listed already.
+    Duplicate,
+    /// A valid, new host (trimmed).
+    Ok(String),
+}
+
+impl HostInput {
+    /// The host to test or add.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            HostInput::Ok(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// The inline message under the field (an English i18n key).
+    pub fn message(&self) -> Option<&'static str> {
+        match self {
+            HostInput::Invalid(msg) => Some(msg),
+            HostInput::Duplicate => Some(Refusal::DuplicateMachine.message()),
+            HostInput::Empty | HostInput::Ok(_) => None,
+        }
+    }
+}
+
+/// Check the add row's field as it is typed (surrounding spaces ignored), with
+/// [`codenotch_core::validate_ssh_host`] and against the machines already listed.
+pub fn check_host_input(text: &str, machines: &[RemoteMachine]) -> HostInput {
+    let host = text.trim();
+    match codenotch_core::validate_ssh_host(host) {
+        Err(SshHostError::Empty) => HostInput::Empty,
+        Err(SshHostError::TooLong) => HostInput::Invalid("Too long: 255 characters at most"),
+        Err(SshHostError::BadChar) => {
+            HostInput::Invalid("Only letters, digits and . _ @ : - (no spaces or quotes)")
+        }
+        Err(SshHostError::BadForm) => HostInput::Invalid(Refusal::InvalidHost.message()),
+        Ok(()) if host_listed(machines, host) => HostInput::Duplicate,
+        Ok(()) => HostInput::Ok(host.to_string()),
+    }
+}
+
+/// The line under the add row for the last connection test, when it was for `host` (the
+/// field's current value; a test of anything else is ignored): "Testing…", "Connected ·
+/// Python 3.12.1 · 12 Claude and 34 Codex sessions" (plus the compressed sessions the machine
+/// cannot read), or why it failed, in the warning tone.
+pub fn remote_test_line(lang: Lang, test: Option<&RemoteTest>, host: &str) -> Option<StatusLine> {
+    let test = test.filter(|t| !host.is_empty() && t.ssh_host == host)?;
+    Some(match &test.state {
+        RemoteTestState::Testing => StatusLine::new(t(lang, "Testing…"), Tone::Muted),
+        RemoteTestState::Done { report } => {
+            let mut text = tf(
+                lang,
+                "Connected · Python {version} · {claude} Claude and {codex} Codex sessions",
+                &[
+                    ("version", &report.python),
+                    ("claude", &count_text(lang, u64::from(report.claude_files))),
+                    ("codex", &count_text(lang, u64::from(report.codex_files))),
+                ],
+            );
+            if report.zst_files > 0 && !report.zst_supported {
+                text = tf(
+                    lang,
+                    "{text} · {n} compressed ones cannot be read there",
+                    &[
+                        ("text", &text),
+                        ("n", &count_text(lang, u64::from(report.zst_files))),
+                    ],
+                );
+            }
+            StatusLine::new(text, Tone::Normal)
+        }
+        RemoteTestState::Failed { error } => {
+            StatusLine::new(remote_error_text(lang, *error, host), Tone::Warn)
+        }
+    })
+}
+
+/// A connection test of `host` is running (its Test button waits).
+pub fn remote_testing(test: Option<&RemoteTest>, host: &str) -> bool {
+    test.is_some_and(|t| t.ssh_host == host && t.state == RemoteTestState::Testing)
 }
 
 #[cfg(test)]
@@ -2587,6 +2915,62 @@ mod tests {
         assert_eq!(values, ["", r"\\.\DISPLAY2"]);
         assert_eq!(monitor_choices(Lang::En, &mons, r"\\.\DISPLAY2").1, 1);
         assert_eq!(monitor_choices(Lang::En, &mons, r"\\.\GONE").1, 0);
+    }
+
+    /// The demo's Grok and Cursor accounts reading one unified pool.
+    fn unify(snap: &mut Snapshot) {
+        use codenotch_core::model::{LimitWindow, Reading, WindowKind};
+        for id in [
+            codenotch_core::demo::ids::GROK,
+            codenotch_core::demo::ids::CURSOR,
+        ] {
+            let account = snap.config.account(id).unwrap().clone();
+            let mut r = Reading::fresh(
+                &account,
+                snap.now,
+                vec![LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly).used(40.0)],
+            );
+            r.headline_window = Some("credits".into());
+            r.pool_key = Some("xs-00112233aabbccdd".into());
+            snap.account_mut(id).unwrap().reading = Some(r);
+        }
+    }
+
+    #[test]
+    fn the_hidden_row_says_whose_ring_shows_its_usage() {
+        use codenotch_core::demo::ids;
+        let mut snap = Snapshot::demo_at(1_800_000_000);
+        unify(&mut snap);
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        for (lang, text) in [
+            (Lang::En, "Same usage as Grok, shown once"),
+            (Lang::Fr, "Même usage que Grok, affiché une fois"),
+        ] {
+            let rows = account_rows_tz(lang, &snap.config, &snap.accounts, snap.now, &utc, false);
+            assert_eq!(rows.len(), snap.config.accounts.len(), "both rows stay");
+            let cursor = rows.iter().find(|r| r.id == ids::CURSOR).unwrap();
+            assert_eq!(cursor.note, text);
+            assert_eq!(cursor.tone, Tone::Muted);
+            let grok = rows.iter().find(|r| r.id == ids::GROK).unwrap();
+            assert_ne!(grok.note, text);
+        }
+        // At the limit: named once, by the shown account.
+        for id in [ids::GROK, ids::CURSOR] {
+            let r = snap.account_mut(id).unwrap().reading.as_mut().unwrap();
+            r.windows[0].used_percent = Some(100.0);
+        }
+        snap.config
+            .accounts
+            .retain(|a| a.id == ids::GROK || a.id == ids::CURSOR);
+        let h = accounts_heading_tz(
+            Lang::En,
+            &snap.config,
+            &snap.accounts,
+            snap.now,
+            &utc,
+            false,
+        );
+        assert_eq!(h.title, "Grok has reached its limit");
     }
 
     #[test]
@@ -3312,6 +3696,7 @@ mod tests {
             cache_write: 0,
         };
         AnalyticsSummary {
+            plan_per_provider: None,
             days: 30,
             generated_at: 5,
             total_tokens: tc(600),
@@ -3735,6 +4120,7 @@ mod tests {
         s.detail = codenotch_core::analytics::SharedDetail::new(
             codenotch_core::analytics::AnalyticsDetail {
                 facts: vec![codenotch_core::analytics::UsageFact {
+                    machine: String::new(),
                     date: "2026-11-02".into(),
                     provider: ProviderKind::Claude,
                     model: "opus".into(),
@@ -3821,6 +4207,22 @@ mod tests {
     }
 
     /// Views of `config`'s accounts with the given plan names (by account index).
+    #[test]
+    fn plans_weigh_only_the_machines_on_the_same_plans() {
+        let config = Config::default();
+        let mut s = summary();
+        // A remote machine on other plans: in the totals, not in the plan usage.
+        let mut plan = s.per_provider.clone();
+        plan[0].cost_usd = 4.0;
+        s.plan_per_provider = Some(plan);
+        let c = comparisons(&s, &config, &[]);
+        assert!((c[0].api_usd - 4.0).abs() < 1e-9);
+        assert!((s.per_provider[0].cost_usd - 10.0).abs() < 1e-9);
+        s.plan_per_provider = None;
+        let c = comparisons(&s, &config, &[]);
+        assert!((c[0].api_usd - 10.0).abs() < 1e-9);
+    }
+
     fn views_with_plans(config: &Config, plans: &[Option<&str>]) -> Vec<AccountView> {
         config
             .accounts
@@ -3985,5 +4387,279 @@ mod tests {
         c.settings.onboarding_done = None;
         apply(&mut c, &Edit::MarkOnboarded).unwrap();
         assert!(!c.needs_welcome());
+    }
+
+    // --- remote machines -----------------------------------------------------------------
+
+    fn remote(id: &str, name: &str, host: &str) -> RemoteMachine {
+        let mut m = RemoteMachine::new(name, host);
+        m.id = id.into();
+        m
+    }
+
+    #[test]
+    fn remote_machine_edits() {
+        let mut c = Config::default();
+        let add = |host: &str| Edit::AddRemoteMachine(Box::new(RemoteMachine::new(host, host)));
+        apply(
+            &mut c,
+            &Edit::AddRemoteMachine(Box::new(remote("m-1", " box ", " me@box "))),
+        )
+        .unwrap();
+        let m = &c.settings.remote_machines[0];
+        assert_eq!((m.name.as_str(), m.ssh_host.as_str()), ("box", "me@box"));
+        assert!(m.enabled && m.same_plans);
+        // Same host (any case): refused; an invalid host: refused; nothing changes.
+        let before = c.clone();
+        assert_eq!(
+            apply(&mut c, &add("ME@BOX")),
+            Err(Refusal::DuplicateMachine)
+        );
+        assert_eq!(
+            apply(&mut c, &add("-oProxyCommand=x")),
+            Err(Refusal::InvalidHost)
+        );
+        assert_eq!(apply(&mut c, &add("")), Err(Refusal::InvalidHost));
+        assert_eq!(c, before);
+        apply(&mut c, &add("dev")).unwrap();
+        assert_eq!(c.settings.remote_machines.len(), 2);
+
+        let on = |id: &str, on: bool| Edit::RemoteMachineEnabled { id: id.into(), on };
+        apply(&mut c, &on("m-1", false)).unwrap();
+        assert!(!c.settings.remote_machines[0].enabled);
+        apply(
+            &mut c,
+            &Edit::RemoteMachineSamePlans {
+                id: "m-1".into(),
+                on: false,
+            },
+        )
+        .unwrap();
+        assert!(!c.settings.remote_machines[0].same_plans);
+        let rename = |name: &str| Edit::RenameRemoteMachine {
+            id: "m-1".into(),
+            name: name.into(),
+        };
+        apply(&mut c, &rename("  build box ")).unwrap();
+        assert_eq!(c.settings.remote_machines[0].name, "build box");
+        assert_eq!(apply(&mut c, &rename("  ")), Err(Refusal::EmptyName));
+        assert_eq!(
+            apply(&mut c, &on("m-gone", true)),
+            Err(Refusal::UnknownMachine)
+        );
+        apply(&mut c, &Edit::RemoveRemoteMachine("m-1".into())).unwrap();
+        assert_eq!(c.settings.remote_machines.len(), 1);
+        assert_eq!(c.settings.remote_machines[0].ssh_host, "dev");
+    }
+
+    #[test]
+    fn add_row_checks_the_host_as_it_is_typed() {
+        let listed = vec![remote("m-1", "box", "me@box")];
+        assert_eq!(check_host_input("", &listed), HostInput::Empty);
+        assert_eq!(check_host_input("   ", &listed), HostInput::Empty);
+        assert_eq!(
+            check_host_input("  dev ", &listed),
+            HostInput::Ok("dev".into())
+        );
+        assert_eq!(check_host_input("ME@box", &listed), HostInput::Duplicate);
+        assert_eq!(
+            check_host_input("ME@box", &listed).message(),
+            Some("This machine is already in the list")
+        );
+        for (bad, msg) in [
+            (
+                "dev box",
+                "Only letters, digits and . _ @ : - (no spaces or quotes)",
+            ),
+            (
+                "host;calc",
+                "Only letters, digits and . _ @ : - (no spaces or quotes)",
+            ),
+            ("-p", "Use an alias from ~/.ssh/config or user@host"),
+            ("user@", "Use an alias from ~/.ssh/config or user@host"),
+        ] {
+            let c = check_host_input(bad, &listed);
+            assert_eq!(c.message(), Some(msg), "{bad}");
+            assert_eq!(c.host(), None);
+        }
+        assert_eq!(
+            check_host_input(&"a".repeat(256), &[]).message(),
+            Some("Too long: 255 characters at most")
+        );
+        assert_eq!(
+            check_host_input("ci@10.0.0.7", &listed).host(),
+            Some("ci@10.0.0.7")
+        );
+    }
+
+    #[test]
+    fn machine_status_lines() {
+        use codenotch_core::RemoteErrorKind;
+        let now = 1_800_000_000;
+        let m = remote("m-1", "box", "me@box");
+        let st = |state: RemoteState, last_ok_at: Option<i64>, sessions: u32| RemoteStatus {
+            id: "m-1".into(),
+            state,
+            last_ok_at,
+            sessions,
+            ..Default::default()
+        };
+        let texts = |lang: Lang, s: &RemoteStatus| -> Vec<(String, Tone)> {
+            remote_status_lines(lang, &m, Some(s), now)
+                .into_iter()
+                .map(|l| (l.text, l.tone))
+                .collect()
+        };
+        assert_eq!(
+            texts(Lang::En, &st(RemoteState::Ok, Some(now - 180), 2_417)),
+            [("Read 3m ago · 2,417 sessions".to_string(), Tone::Muted)]
+        );
+        assert_eq!(
+            texts(Lang::Fr, &st(RemoteState::Ok, Some(now - 180), 2_417))[0].0,
+            "Lue il y a 3 min · 2\u{a0}417 sessions"
+        );
+        assert_eq!(
+            texts(Lang::En, &st(RemoteState::Ok, Some(now - 30), 1))[0].0,
+            "Read just now · 1 session"
+        );
+        // A first read (never read before, or the server has more): its own wording.
+        assert_eq!(
+            texts(Lang::En, &st(RemoteState::Reading { more: false }, None, 0))[0].0,
+            "First read in progress…"
+        );
+        assert_eq!(
+            texts(
+                Lang::En,
+                &st(RemoteState::Reading { more: true }, Some(now - 60), 312)
+            )[0]
+            .0,
+            "First read in progress… · 312 sessions so far"
+        );
+        assert_eq!(
+            texts(
+                Lang::Fr,
+                &st(RemoteState::Reading { more: false }, Some(now - 600), 9)
+            )[0]
+            .0,
+            "Lecture…"
+        );
+        assert_eq!(
+            texts(Lang::En, &st(RemoteState::Never, None, 0))[0].0,
+            "Waiting for the first read…"
+        );
+        // A failure: the message with the host filled in, warning tone, the figures kept.
+        let mut failed = st(RemoteState::Failed, Some(now - 2 * 3600), 40);
+        failed.error = Some(RemoteErrorKind::HostKeyUnknown);
+        let lines = texts(Lang::En, &failed);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].1, Tone::Warn);
+        assert!(lines[0].0.contains("Run ssh me@box once"), "{}", lines[0].0);
+        assert!(!lines[0].0.contains("{host}"));
+        assert_eq!(
+            lines[1],
+            ("Figures from 2h ago kept.".to_string(), Tone::Muted)
+        );
+        assert_eq!(
+            texts(Lang::Fr, &failed)[1].0,
+            "Chiffres d'il y a 2 h conservés."
+        );
+        failed.last_ok_at = None;
+        assert_eq!(texts(Lang::En, &failed).len(), 1);
+        // Compressed sessions the machine could not read.
+        let mut zst = st(RemoteState::Ok, Some(now - 60), 5);
+        zst.skipped_zst = 3;
+        let lines = texts(Lang::En, &zst);
+        assert_eq!(lines[1].1, Tone::Warn);
+        assert!(lines[1]
+            .0
+            .starts_with("3 compressed Codex sessions could not be read"));
+        zst.skipped_zst = 1;
+        assert!(texts(Lang::Fr, &zst)[1]
+            .0
+            .starts_with("1 session Codex compressée n'a pas pu être lue"));
+        // Off: one muted line whatever the engine said.
+        let mut off = m.clone();
+        off.enabled = false;
+        let lines = remote_status_lines(Lang::En, &off, Some(&failed), now);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].tone, Tone::Muted);
+        assert!(lines[0].text.starts_with("Off:"));
+        // Read now: only for a machine that is on and not being read.
+        assert!(remote_can_read_now(&m, None));
+        assert!(remote_can_read_now(&m, Some(&failed)));
+        assert!(!remote_can_read_now(&off, None));
+        assert!(!remote_can_read_now(
+            &m,
+            Some(&st(RemoteState::Reading { more: false }, None, 0))
+        ));
+    }
+
+    #[test]
+    fn connection_test_line_follows_the_field() {
+        use codenotch_core::{RemoteErrorKind, RemoteTestReport};
+        let done = RemoteTest {
+            ssh_host: "dev".into(),
+            state: RemoteTestState::Done {
+                report: RemoteTestReport {
+                    python: "3.12.8".into(),
+                    claude_files: 1_203,
+                    codex_files: 87,
+                    zst_files: 0,
+                    zst_supported: false,
+                },
+            },
+        };
+        assert_eq!(remote_test_line(Lang::En, None, "dev"), None);
+        assert_eq!(remote_test_line(Lang::En, Some(&done), "other"), None);
+        assert_eq!(remote_test_line(Lang::En, Some(&done), ""), None);
+        let line = remote_test_line(Lang::En, Some(&done), "dev").unwrap();
+        assert_eq!(
+            line.text,
+            "Connected · Python 3.12.8 · 1,203 Claude and 87 Codex sessions"
+        );
+        assert_eq!(line.tone, Tone::Normal);
+        assert_eq!(
+            remote_test_line(Lang::Fr, Some(&done), "dev").unwrap().text,
+            "Connecté · Python 3.12.8 · 1\u{a0}203 sessions Claude et 87 sessions Codex"
+        );
+        let mut zst = done.clone();
+        if let RemoteTestState::Done { report } = &mut zst.state {
+            report.zst_files = 12;
+        }
+        assert!(remote_test_line(Lang::En, Some(&zst), "dev")
+            .unwrap()
+            .text
+            .ends_with(" · 12 compressed ones cannot be read there"));
+        let testing = RemoteTest {
+            ssh_host: "dev".into(),
+            state: RemoteTestState::Testing,
+        };
+        assert_eq!(
+            remote_test_line(Lang::En, Some(&testing), "dev")
+                .unwrap()
+                .text,
+            "Testing…"
+        );
+        assert!(remote_testing(Some(&testing), "dev"));
+        assert!(!remote_testing(Some(&testing), "box"));
+        assert!(!remote_testing(Some(&done), "dev"));
+        let failed = RemoteTest {
+            ssh_host: "me@box".into(),
+            state: RemoteTestState::Failed {
+                error: RemoteErrorKind::HostKeyUnknown,
+            },
+        };
+        let line = remote_test_line(Lang::Fr, Some(&failed), "me@box").unwrap();
+        assert_eq!(line.tone, Tone::Warn);
+        assert!(line.text.contains("ssh me@box"));
+    }
+
+    #[test]
+    fn counts_are_grouped() {
+        assert_eq!(count_text(Lang::En, 0), "0");
+        assert_eq!(count_text(Lang::En, 999), "999");
+        assert_eq!(count_text(Lang::En, 1_000), "1,000");
+        assert_eq!(count_text(Lang::En, 1_234_567), "1,234,567");
+        assert_eq!(count_text(Lang::Fr, 12_345), "12\u{a0}345");
     }
 }

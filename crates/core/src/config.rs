@@ -549,6 +549,17 @@ pub struct Settings {
     )]
     pub teams_excluded_accounts: Vec<String>,
 
+    // ----- remote machines (analytics over SSH; empty by default and then not written) -----
+    /// Other machines whose Claude Code / Codex usage Analytics also counts, read over SSH
+    /// (see `codenotch_analytics::remote`). An entry that cannot be read is dropped, the
+    /// others are kept.
+    #[serde(
+        default,
+        deserialize_with = "lenient_machines",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub remote_machines: Vec<RemoteMachine>,
+
     /// Unknown keys, preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -613,6 +624,7 @@ impl Default for Settings {
             teams_sync_enabled: false,
             teams_endpoint: String::new(),
             teams_excluded_accounts: Vec::new(),
+            remote_machines: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -655,6 +667,151 @@ impl RemovedAccount {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Remote machines
+// ---------------------------------------------------------------------------------------------
+
+/// Longest accepted `sshHost`.
+pub const SSH_HOST_MAX: usize = 255;
+/// Longest accepted remote machine id.
+pub const REMOTE_ID_MAX: usize = 40;
+
+/// `true`, or the value when it is a JSON boolean.
+fn lenient_true<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool().unwrap_or(true))
+}
+
+/// Every entry that reads as a [`RemoteMachine`]; others are dropped (a non-array is empty).
+fn lenient_machines<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<RemoteMachine>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(match value {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Another machine whose Claude Code / Codex transcripts are read over SSH for Analytics
+/// (`settings.remoteMachines`). Nothing is installed on or written to it.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteMachine {
+    /// Stable, filesystem-safe id (`m-<hex>`, see [`is_safe_remote_id`]); names the cache file
+    /// `analytics-remote-<id>.json` and the `machine` of the analytics facts.
+    #[serde(default, deserialize_with = "lenient")]
+    pub id: String,
+    /// User-visible name ("dev box").
+    #[serde(default, deserialize_with = "lenient")]
+    pub name: String,
+    /// An alias from `~/.ssh/config` or `user@host` (see [`validate_ssh_host`]).
+    #[serde(default, deserialize_with = "lenient")]
+    pub ssh_host: String,
+    /// Disabled: not read, figures hidden, cache file kept.
+    #[serde(default = "default_true", deserialize_with = "lenient_true")]
+    pub enabled: bool,
+    /// Its usage draws on the same subscriptions as this PC: it then counts in the plan
+    /// comparison ("used vs paid") and the forecasts' activity profile. Totals always count it.
+    #[serde(default = "default_true", deserialize_with = "lenient_true")]
+    pub same_plans: bool,
+    /// Unknown keys, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The host and name may identify a person or a network: ids and switches only.
+impl std::fmt::Debug for RemoteMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteMachine")
+            .field("id", &self.id)
+            .field("enabled", &self.enabled)
+            .field("same_plans", &self.same_plans)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteMachine {
+    /// New enabled machine with a fresh id (`m-<hex time><counter>`), same plans on.
+    pub fn new(name: impl Into<String>, ssh_host: impl Into<String>) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xfff;
+        Self {
+            id: format!("m-{:x}{:03x}", nanos & 0xffff_ffff_ffff, n),
+            name: name.into(),
+            ssh_host: ssh_host.into(),
+            enabled: true,
+            same_plans: true,
+            extra: Map::new(),
+        }
+    }
+
+    /// The name, else the host, else the id.
+    pub fn label(&self) -> &str {
+        [self.name.trim(), self.ssh_host.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
+/// A remote machine id usable in a file name: 1..=[`REMOTE_ID_MAX`] chars of `[a-z0-9-]`,
+/// not starting with `-`.
+pub fn is_safe_remote_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= REMOTE_ID_MAX
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Why an `sshHost` is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshHostError {
+    Empty,
+    TooLong,
+    /// A character outside `[A-Za-z0-9._@:-]` (spaces, quotes, `[ ]`, shell or ssh syntax).
+    BadChar,
+    /// Starts with `-` (would read as an ssh option) or an empty user / host around `@`.
+    BadForm,
+}
+
+/// Check an `sshHost`: an `~/.ssh/config` alias, `host`, `user@host` or a bare IPv6 address.
+/// Strict on purpose (it reaches a command line): non-empty, at most [`SSH_HOST_MAX`] chars of
+/// `[A-Za-z0-9._@:-]`, never starting with `-` (option injection), at most one `@` with a
+/// non-empty user and host, neither of which starts with `-`. Brackets are refused (ssh takes a
+/// bare IPv6 address). Checked when saved by the UI and again right before ssh starts.
+pub fn validate_ssh_host(host: &str) -> std::result::Result<(), SshHostError> {
+    if host.is_empty() {
+        return Err(SshHostError::Empty);
+    }
+    if host.len() > SSH_HOST_MAX {
+        return Err(SshHostError::TooLong);
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'))
+    {
+        return Err(SshHostError::BadChar);
+    }
+    let (user, name) = match host.split_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, host),
+    };
+    let bad = |s: &str| s.is_empty() || s.starts_with('-') || s.contains('@');
+    if host.starts_with('-') || bad(name) || user.is_some_and(bad) {
+        return Err(SshHostError::BadForm);
+    }
+    Ok(())
+}
+
 /// The one key format of `planPricesEur` (see [`Settings::plan_prices_eur`]):
 /// `"Claude Max"` for a known plan, `"Claude"` when the plan is unknown.
 pub fn plan_price_key(provider: &ProviderKind, plan: Option<&str>) -> String {
@@ -664,8 +821,36 @@ pub fn plan_price_key(provider: &ProviderKind, plan: Option<&str>) -> String {
     }
 }
 
-/// Date of the public list prices in [`LIST_PRICES_USD`] (check them again after it).
+/// Date of the public list prices in [`LIST_PRICES_USD`] (check them again after it), except
+/// the X Subscription plans (see [`X_SUBSCRIPTION_PRICES_AS_OF`]).
 pub const LIST_PRICES_AS_OF: &str = "2026-06";
+
+/// Date of the X Subscription prices in [`LIST_PRICES_USD`] (Grok Plus / Premium / Super /
+/// Ultra, and the same plans read through Cursor), from docs.grok.com/x-subscription/pricing.
+/// Only these were checked on that date.
+pub const X_SUBSCRIPTION_PRICES_AS_OF: &str = "2026-12";
+
+/// Plan names of the X Subscription (one weekly pool shared by Grok Build, the CLI and the Grok
+/// apps), as [`normalise_plan`] gives them.
+pub const X_SUBSCRIPTION_PLANS: &[&str] = &["plus", "premium", "super", "ultra"];
+
+/// Date of the list price of a plan: [`X_SUBSCRIPTION_PRICES_AS_OF`] for an X Subscription plan
+/// of Grok (or Cursor, except its legacy Ultra), else [`LIST_PRICES_AS_OF`].
+pub fn list_price_as_of(provider: &ProviderKind, plan: Option<&str>) -> &'static str {
+    let plan = plan
+        .map(|p| normalise_plan(provider, p))
+        .unwrap_or_default();
+    let x_plan = match provider {
+        ProviderKind::Grok => X_SUBSCRIPTION_PLANS.contains(&plan.as_str()),
+        ProviderKind::Cursor => plan != "ultra" && X_SUBSCRIPTION_PLANS.contains(&plan.as_str()),
+        _ => false,
+    };
+    if x_plan {
+        X_SUBSCRIPTION_PRICES_AS_OF
+    } else {
+        LIST_PRICES_AS_OF
+    }
+}
 
 /// Built-in monthly list prices (USD, individual monthly billing, before tax) of well-known
 /// plans, used to compare with the API-equivalent cost when the user has not entered a price
@@ -684,12 +869,22 @@ pub const LIST_PRICES_USD: &[(ProviderKind, &[&str], f64)] = &[
     (ProviderKind::Codex, &["pro"], 200.0),
     (ProviderKind::Cursor, &["pro"], 20.0),
     (ProviderKind::Cursor, &["pro+", "pro plus"], 60.0),
+    // Legacy Cursor Ultra and X Subscription Ultra cost the same.
     (ProviderKind::Cursor, &["ultra"], 200.0),
+    // X Subscription plans read through Cursor / Grok Build (X_SUBSCRIPTION_PRICES_AS_OF).
+    (ProviderKind::Cursor, &["plus"], 8.0),
+    (ProviderKind::Cursor, &["premium"], 30.0),
+    (ProviderKind::Cursor, &["super"], 100.0),
     // GitHub's API still calls Copilot Pro "individual".
     (ProviderKind::Copilot, &["pro", "individual"], 10.0),
     (ProviderKind::Copilot, &["pro+", "pro plus"], 39.0),
     (ProviderKind::Grok, &["supergrok"], 30.0),
     (ProviderKind::Grok, &["supergrok heavy"], 300.0),
+    // X Subscription (X_SUBSCRIPTION_PRICES_AS_OF).
+    (ProviderKind::Grok, &["plus"], 8.0),
+    (ProviderKind::Grok, &["premium"], 30.0),
+    (ProviderKind::Grok, &["super"], 100.0),
+    (ProviderKind::Grok, &["ultra"], 200.0),
 ];
 
 /// Plan name for matching: lower case, `_` / `-` / runs of spaces → one space, a leading
@@ -969,6 +1164,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_hosts_are_checked_strictly() {
+        for ok in [
+            "devbox",
+            "dev@devbox",
+            "dev.box-1_a",
+            "u@10.0.0.2",
+            "fe80::1",
+            "deploy@2001:db8::7",
+            &"a".repeat(SSH_HOST_MAX),
+        ] {
+            assert_eq!(validate_ssh_host(ok), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            ("", SshHostError::Empty),
+            ("-oProxyCommand=calc", SshHostError::BadChar),
+            ("-oProxyCommand", SshHostError::BadForm),
+            ("-p", SshHostError::BadForm),
+            ("@host", SshHostError::BadForm),
+            ("user@", SshHostError::BadForm),
+            ("a@b@c", SshHostError::BadForm),
+            ("u@-oProxyCommand", SshHostError::BadForm),
+            ("dev box", SshHostError::BadChar),
+            (" devbox", SshHostError::BadChar),
+            ("host;calc", SshHostError::BadChar),
+            ("$(id)", SshHostError::BadChar),
+            ("h'x", SshHostError::BadChar),
+            ("h\"x", SshHostError::BadChar),
+            ("[::1]", SshHostError::BadChar),
+            ("h\n", SshHostError::BadChar),
+            ("hôte", SshHostError::BadChar),
+        ] {
+            assert_eq!(validate_ssh_host(bad), Err(why), "{bad:?}");
+        }
+        assert_eq!(
+            validate_ssh_host(&"a".repeat(SSH_HOST_MAX + 1)),
+            Err(SshHostError::TooLong)
+        );
+    }
+
+    #[test]
+    fn remote_machines_read_leniently_and_are_not_written_when_empty() {
+        let c = Config::default();
+        assert!(!c.to_json().unwrap().contains("remoteMachines"));
+        let text = r#"{"settings":{"remoteMachines":[
+            {"id":"m-1","name":"dev","sshHost":"dev@box","sameOwner":"kept"},
+            {"id":"m-2","sshHost":"ci","enabled":false,"samePlans":false},
+            {"id":"m-3","sshHost":"x","enabled":"yes"},
+            7,
+            "junk"
+        ]}}"#;
+        let c = Config::parse(text).unwrap();
+        let m = &c.settings.remote_machines;
+        assert_eq!(m.len(), 3);
+        assert!(m[0].enabled && m[0].same_plans, "defaults on");
+        assert_eq!(
+            m[0].extra.get("sameOwner").and_then(|v| v.as_str()),
+            Some("kept")
+        );
+        assert!(!m[1].enabled && !m[1].same_plans);
+        assert!(m[2].enabled, "a non-boolean keeps the default");
+        let back = Config::parse(&c.to_json().unwrap()).unwrap();
+        assert_eq!(back.settings.remote_machines, c.settings.remote_machines);
+        assert!(c.to_json().unwrap().contains("\"sshHost\""));
+        let c = Config::parse(r#"{"settings":{"remoteMachines":{"not":"a list"}}}"#).unwrap();
+        assert!(c.settings.remote_machines.is_empty());
+    }
+
+    #[test]
+    fn remote_machine_ids_are_file_safe_and_debug_hides_the_host() {
+        let a = RemoteMachine::new("Alice's box", "alice@home.example");
+        let b = RemoteMachine::new("b", "b");
+        assert!(is_safe_remote_id(&a.id) && is_safe_remote_id(&b.id));
+        assert_ne!(a.id, b.id);
+        for bad in [
+            "",
+            "-x",
+            "../x",
+            "M-1",
+            "m 1",
+            "m/1",
+            &"m".repeat(REMOTE_ID_MAX + 1),
+        ] {
+            assert!(!is_safe_remote_id(bad), "{bad}");
+        }
+        let text = format!("{a:?}");
+        assert!(!text.contains("alice") && !text.contains("Alice"), "{text}");
+        assert_eq!(a.label(), "Alice's box");
+        let mut nameless = RemoteMachine::new(" ", "h");
+        assert_eq!(nameless.label(), "h");
+        nameless.ssh_host.clear();
+        assert_eq!(nameless.label(), nameless.id);
+    }
+
+    #[test]
     fn list_prices_match_the_plan_names_providers_report() {
         let usd = |p: ProviderKind, plan: &str| list_price_usd(&p, Some(plan));
         assert_eq!(usd(ProviderKind::Claude, "Max 20x"), Some(200.0));
@@ -990,6 +1279,42 @@ mod tests {
         assert_eq!(usd(ProviderKind::Copilot, "GitHub Copilot Pro"), Some(10.0));
         assert_eq!(usd(ProviderKind::Glm, "Pro"), None);
         assert_eq!(list_price_usd(&ProviderKind::Claude, None), None);
+    }
+
+    #[test]
+    fn x_subscription_prices_and_their_date() {
+        let usd = |p: ProviderKind, plan: &str| list_price_usd(&p, Some(plan));
+        for p in [ProviderKind::Grok, ProviderKind::Cursor] {
+            assert_eq!(usd(p.clone(), "Plus"), Some(8.0));
+            assert_eq!(usd(p.clone(), "Premium"), Some(30.0));
+            assert_eq!(usd(p.clone(), "Super"), Some(100.0));
+            assert_eq!(usd(p.clone(), "Ultra"), Some(200.0));
+            assert_eq!(
+                list_price_as_of(&p, Some("Premium")),
+                X_SUBSCRIPTION_PRICES_AS_OF
+            );
+        }
+        // Saved price keys keep working ("Grok Premium" is the key of the plan "Premium").
+        assert_eq!(usd(ProviderKind::Grok, "Grok Premium"), Some(30.0));
+        // Legacy plans keep their price and the older date.
+        assert_eq!(usd(ProviderKind::Grok, "SuperGrok"), Some(30.0));
+        assert_eq!(usd(ProviderKind::Cursor, "Pro"), Some(20.0));
+        assert_eq!(
+            list_price_as_of(&ProviderKind::Grok, Some("SuperGrok")),
+            LIST_PRICES_AS_OF
+        );
+        assert_eq!(
+            list_price_as_of(&ProviderKind::Cursor, Some("Ultra")),
+            LIST_PRICES_AS_OF
+        );
+        assert_eq!(
+            list_price_as_of(&ProviderKind::Claude, Some("Plus")),
+            LIST_PRICES_AS_OF
+        );
+        assert_eq!(
+            list_price_as_of(&ProviderKind::Grok, None),
+            LIST_PRICES_AS_OF
+        );
     }
 
     #[test]

@@ -95,6 +95,14 @@ pub struct Tuning {
     /// Longest sleep of the Teams worker between two upload checks (only runs while Teams
     /// sync is on and paired).
     pub teams_wake: Duration,
+    /// Remote machines: first reads this long after the first local analytics run.
+    pub remote_after_local: Duration,
+    /// Remote machines: period between two reads.
+    pub remote_every: Duration,
+    /// Remote machines: pause before the next round while the server says there is more.
+    pub remote_more_pause: Duration,
+    /// Remote machines: waits after 1, 2, 3+ failures in a row.
+    pub remote_backoff: [Duration; 3],
 }
 
 impl Default for Tuning {
@@ -114,6 +122,14 @@ impl Default for Tuning {
             fetch_stall: Duration::from_secs(10 * 60),
             activity: true,
             teams_wake: Duration::from_secs(1),
+            remote_after_local: Duration::from_secs(5),
+            remote_every: Duration::from_secs(15 * 60),
+            remote_more_pause: Duration::from_secs(2),
+            remote_backoff: [
+                Duration::from_secs(60),
+                Duration::from_secs(5 * 60),
+                Duration::from_secs(15 * 60),
+            ],
         }
     }
 }
@@ -144,6 +160,10 @@ pub struct EngineOptions {
     pub tuning: Tuning,
     /// Self-update wiring.
     pub update: UpdateOptions,
+    /// How remote machines are read. `None` (default) = the system OpenSSH client
+    /// (`codenotch_analytics::remote::SshTransport`), off under `CODENOTCH_NO_SPAWN=1`. Tests
+    /// inject fakes here.
+    pub remote_transport: Option<Arc<dyn codenotch_analytics::remote::Transport>>,
 }
 
 /// How the engine runs the self-updater ([`update::Updater`]).
@@ -182,6 +202,7 @@ impl EngineOptions {
                 enabled: true,
                 ..UpdateOptions::default()
             },
+            remote_transport: None,
         }
     }
 

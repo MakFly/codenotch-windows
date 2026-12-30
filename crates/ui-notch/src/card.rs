@@ -125,8 +125,10 @@ pub struct CardCtx<'a, Tz: TimeZone> {
 pub fn card_model<Tz: TimeZone>(view: &AccountView, cx: &CardCtx<'_, Tz>) -> CardModel {
     let lang = cx.lang;
     let provider = view.account.provider.clone();
-    let title = tf(lang, "{name} Usage", &[("name", provider.display_name())]);
     let reading = view.reading.as_ref();
+    // "Grok Build Usage" for the unified pool (codenotch_core::pool).
+    let product = codenotch_core::pool::product_name(&provider, reading);
+    let title = tf(lang, "{name} Usage", &[("name", product)]);
 
     let account_line = cx.multi.then(|| {
         let who = reading
@@ -452,6 +454,40 @@ mod tests {
                 Block::Group { rows, .. } => rows.iter().collect(),
             })
             .collect()
+    }
+
+    /// The demo's Grok and Cursor accounts reading one unified pool.
+    fn unify(snap: &mut Snapshot) {
+        use codenotch_core::model::{LimitWindow, Reading, WindowKind};
+        for id in [ids::GROK, ids::CURSOR] {
+            let account = snap.config.account(id).unwrap().clone();
+            let mut r = Reading::fresh(
+                &account,
+                snap.now,
+                vec![LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly).used(40.0)],
+            );
+            r.headline_window = Some("credits".into());
+            r.pool_key = Some("xs-00112233aabbccdd".into());
+            snap.account_mut(id).unwrap().reading = Some(r);
+        }
+    }
+
+    #[test]
+    fn unified_pool_card_is_titled_grok_build() {
+        let mut s = Snapshot::demo_at(NOW);
+        unify(&mut s);
+        assert_eq!(
+            model(&s, ids::GROK, Lang::En, false).title,
+            "Grok Build Usage"
+        );
+        assert_eq!(
+            model(&s, ids::CURSOR, Lang::En, false).title,
+            "Grok Build Usage"
+        );
+        assert_eq!(
+            model(&s, ids::CLAUDE, Lang::En, false).title,
+            "Claude Usage"
+        );
     }
 
     #[test]

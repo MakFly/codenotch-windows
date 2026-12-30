@@ -10,6 +10,11 @@
 //! * [`SessionFact`]: one row per transcript file with the (date, model) pairs it was active
 //!   on, for exact distinct session counts under any filter / date window.
 //!
+//! Every row carries a `machine`: `""` for this PC, else the id of a remote machine read over
+//! SSH (`settings.remoteMachines`), so rows are unique per (date, machine, provider, model) and
+//! per (machine, provider, model, weekday, hour); every query sums across machines unless the
+//! filter names some ([`UsageFilter::machines`]).
+//!
 //! Dates are local `YYYY-MM-DD` strings (they compare correctly as strings). Costs cover priced
 //! tokens only: when `unpriced_tokens > 0` a cost is a lower bound.
 //!
@@ -44,6 +49,9 @@ pub fn fact_days(period_days: u32) -> u32 {
 pub struct UsageFact {
     /// Local date `YYYY-MM-DD`.
     pub date: String,
+    /// `""` = this PC, else a remote machine id.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub machine: String,
     pub provider: ProviderKind,
     /// Model id as written by the CLI (`-fast` appended for Claude fast-mode turns).
     pub model: String,
@@ -61,6 +69,9 @@ pub struct UsageFact {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HourCell {
+    /// `""` = this PC, else a remote machine id.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub machine: String,
     pub provider: ProviderKind,
     pub model: String,
     /// 0 = Monday … 6 = Sunday (local time).
@@ -85,6 +96,9 @@ pub struct SessionActivity {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionFact {
+    /// `""` = this PC, else a remote machine id.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub machine: String,
     pub provider: ProviderKind,
     /// Sorted, distinct.
     pub activity: Vec<SessionActivity>,
@@ -95,6 +109,8 @@ pub struct SessionFact {
 pub struct UsageFilter {
     pub providers: Vec<ProviderKind>,
     pub models: Vec<String>,
+    /// Machine ids (`""` = this PC); empty = every machine in the data.
+    pub machines: Vec<String>,
 }
 
 impl UsageFilter {
@@ -105,17 +121,28 @@ impl UsageFilter {
     pub fn provider(p: ProviderKind) -> Self {
         Self {
             providers: vec![p],
-            models: Vec::new(),
+            ..Self::default()
         }
     }
     pub fn model(provider: ProviderKind, model: impl Into<String>) -> Self {
         Self {
             providers: vec![provider],
             models: vec![model.into()],
+            ..Self::default()
         }
     }
-    pub fn matches(&self, provider: &ProviderKind, model: &str) -> bool {
-        (self.providers.is_empty() || self.providers.contains(provider))
+    /// The same filter limited to `machines` (`""` = this PC).
+    pub fn on_machines<I, S>(mut self, machines: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.machines = machines.into_iter().map(Into::into).collect();
+        self
+    }
+    pub fn matches(&self, machine: &str, provider: &ProviderKind, model: &str) -> bool {
+        (self.machines.is_empty() || self.machines.iter().any(|m| m == machine))
+            && (self.providers.is_empty() || self.providers.contains(provider))
             && (self.models.is_empty() || self.models.iter().any(|m| m == model))
     }
 }
@@ -222,7 +249,7 @@ impl AnalyticsDetail {
         self.facts.iter().filter(move |f| {
             f.date.as_str() >= from
                 && f.date.as_str() <= to
-                && filter.matches(&f.provider, &f.model)
+                && filter.matches(&f.machine, &f.provider, &f.model)
         })
     }
 
@@ -234,7 +261,7 @@ impl AnalyticsDetail {
                 s.activity.iter().any(|a| {
                     a.date.as_str() >= from
                         && a.date.as_str() <= to
-                        && filter.matches(&s.provider, &a.model)
+                        && filter.matches(&s.machine, &s.provider, &a.model)
                 })
             })
             .count() as u32
@@ -275,7 +302,7 @@ impl AnalyticsDetail {
             for a in &s.activity {
                 if a.date.as_str() >= from
                     && a.date.as_str() <= to
-                    && filter.matches(&s.provider, &a.model)
+                    && filter.matches(&s.machine, &s.provider, &a.model)
                     && seen.insert(a.date.as_str())
                 {
                     *sessions.entry(a.date.as_str()).or_default() += 1;
@@ -348,11 +375,24 @@ impl AnalyticsDetail {
     pub fn week_hour_tokens(&self, filter: &UsageFilter) -> [[u64; 24]; 7] {
         let mut grid = [[0u64; 24]; 7];
         for c in &self.hours {
-            if filter.matches(&c.provider, &c.model) && c.weekday < 7 && c.hour < 24 {
+            if filter.matches(&c.machine, &c.provider, &c.model) && c.weekday < 7 && c.hour < 24 {
                 grid[c.weekday as usize][c.hour as usize] += c.tokens;
             }
         }
         grid
+    }
+
+    /// Distinct machines with usage in `from ..= to` (`""` = this PC first, then remote ids
+    /// sorted), for the machine filter.
+    pub fn machines_in(&self, from: &str, to: &str) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for f in self.in_window(&UsageFilter::all(), from, to) {
+            if !v.contains(&f.machine) {
+                v.push(f.machine.clone());
+            }
+        }
+        v.sort();
+        v
     }
 
     /// Distinct (provider, model) pairs with usage in `from ..= to`, canonical provider order
@@ -472,6 +512,7 @@ mod tests {
 
     fn fact(date: &str, p: ProviderKind, model: &str, input: u64, cost: f64) -> UsageFact {
         UsageFact {
+            machine: String::new(),
             date: date.into(),
             provider: p,
             model: model.into(),
@@ -508,6 +549,7 @@ mod tests {
             ],
             hours: vec![
                 HourCell {
+                    machine: String::new(),
                     provider: ProviderKind::Claude,
                     model: "opus".into(),
                     weekday: 2,
@@ -516,6 +558,7 @@ mod tests {
                     ..Default::default()
                 },
                 HourCell {
+                    machine: String::new(),
                     provider: ProviderKind::Codex,
                     model: "gpt".into(),
                     weekday: 3,
@@ -526,14 +569,17 @@ mod tests {
             ],
             sessions: vec![
                 SessionFact {
+                    machine: String::new(),
                     provider: ProviderKind::Claude,
                     activity: vec![act("2026-11-09", "opus"), act("2026-11-11", "sonnet")],
                 },
                 SessionFact {
+                    machine: String::new(),
                     provider: ProviderKind::Claude,
                     activity: vec![act("2026-11-11", "opus"), act("2026-11-11", "sonnet")],
                 },
                 SessionFact {
+                    machine: String::new(),
                     provider: ProviderKind::Codex,
                     activity: vec![act("2026-11-12", "gpt")],
                 },
@@ -595,6 +641,61 @@ mod tests {
         assert_eq!(g[3][23], 30);
         assert_eq!(g[2][9], 0);
         assert_eq!(d.models_in(&d.period_from, &d.today).len(), 3);
+    }
+
+    #[test]
+    fn machine_filter_and_rows_per_machine() {
+        let mut d = detail();
+        // The same (date, provider, model) on a remote machine: its own row.
+        let mut remote = fact("2026-11-11", ProviderKind::Claude, "opus", 7, 0.7);
+        remote.machine = "m-dev".into();
+        d.facts.push(remote);
+        d.sessions.push(SessionFact {
+            machine: "m-dev".into(),
+            provider: ProviderKind::Claude,
+            activity: vec![act("2026-11-11", "opus")],
+        });
+        d.hours.push(HourCell {
+            machine: "m-dev".into(),
+            provider: ProviderKind::Claude,
+            model: "opus".into(),
+            weekday: 2,
+            hour: 9,
+            tokens: 7,
+            ..Default::default()
+        });
+        let all = d.period_totals(&UsageFilter::all());
+        assert_eq!((all.tokens.input, all.sessions), (67, 4));
+        let here = d.period_totals(&UsageFilter::all().on_machines([""]));
+        assert_eq!((here.tokens.input, here.sessions), (60, 3));
+        let dev = d.period_totals(
+            &UsageFilter::model(ProviderKind::Claude, "opus").on_machines(["m-dev"]),
+        );
+        assert_eq!((dev.tokens.input, dev.sessions), (7, 1));
+        assert_eq!(d.week_hour_tokens(&UsageFilter::all())[2][9], 17);
+        assert_eq!(
+            d.week_hour_tokens(&UsageFilter::all().on_machines([""]))[2][9],
+            10
+        );
+        assert_eq!(d.machines_in(&d.period_from, &d.today), ["", "m-dev"]);
+        assert_eq!(
+            d.models_in(&d.period_from, &d.today).len(),
+            3,
+            "models stay distinct"
+        );
+        let s = d.series(
+            &UsageFilter::all(),
+            "2026-11-11",
+            "2026-11-12",
+            SeriesBy::Model,
+        );
+        assert_eq!(s.len(), 3, "one series per model, machines summed");
+        // Older serialised rows (no machine) read as this PC; this PC's rows omit the key.
+        let old: UsageFact =
+            serde_json::from_str(r#"{"date":"2026-11-11","provider":"claude","model":"opus"}"#)
+                .unwrap();
+        assert_eq!(old.machine, "");
+        assert!(!serde_json::to_string(&old).unwrap().contains("machine"));
     }
 
     #[test]

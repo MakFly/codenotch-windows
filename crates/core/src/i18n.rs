@@ -207,8 +207,8 @@ pub static FR: &[(&str, &str)] = &[
         "Connectez-vous à Codex pour voir votre consommation.",
     ),
     (
-        "Sign in to Cursor to see usage.",
-        "Connectez-vous à Cursor pour voir votre consommation.",
+        "Sign in to Cursor / Grok Build to see usage.",
+        "Connectez-vous à Cursor / Grok Build pour voir votre consommation.",
     ),
     (
         "Run grok login to see usage.",

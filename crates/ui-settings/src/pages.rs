@@ -5,8 +5,8 @@ use crate::i18n::{t, tf};
 use crate::logic::{self, Edit, Tone, UpdateAction};
 use crate::view::{Field, Limit, SettingsView};
 use crate::widgets::{
-    self, caption, eid, fill_rest, group, item, item_disabled, mark_avatar, mark_for, note,
-    section, surface, tabular, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION,
+    self, caption, eid, fill_rest, glyph, group, icon, item, item_disabled, mark_avatar, mark_for,
+    note, section, surface, tabular, Btn, BtnKind, ComboBox, MenuEntry, MoreMenu, Toggle, CAPTION,
     CONTROL_H, DESC, FONT, LOGO, ROW_PAD_X,
 };
 use crate::Page;
@@ -39,6 +39,20 @@ const PLAN_FIELD_COL_W: f32 = PLAN_INPUT_W + 8.0 + PLAN_SUFFIX_W;
 const PLAN_METER_H: f32 = 6.0;
 const PLAN_STACK_W: f32 = 640.0;
 
+/// Drag handle of the account rows (shadcn's dashboard-01 table: Tabler's grip at `size-3` in a
+/// `size-7` ghost button): a zone [`GRIP_ZONE_W`] wide, full row height, starting
+/// [`GRIP_ZONE_LEFT`] from the list's inner left edge, the [`GRIP_ICON`] px icon centred in it
+/// (whole-pixel offset [`GRIP_ICON_X`]), and [`GRIP_GAP`] before the provider logo.
+const GRIP_ZONE_LEFT: f32 = 8.0;
+const GRIP_ZONE_W: f32 = 28.0;
+const GRIP_ICON: f32 = 12.0;
+const GRIP_ICON_X: f32 = (GRIP_ZONE_W - GRIP_ICON) / 2.0;
+const GRIP_GAP: f32 = 8.0;
+/// Left padding of an account row: the provider logo starts after the handle zone (44 px).
+const ACCOUNT_PAD_L: f32 = GRIP_ZONE_LEFT + GRIP_ZONE_W + GRIP_GAP;
+/// What the handle takes from the row's content width, next to an ordinary row's padding.
+const GRIP_INSET: f32 = ACCOUNT_PAD_L - ROW_PAD_X;
+
 pub(crate) fn s(text: impl Into<String>) -> SharedString {
     SharedString::from(text.into())
 }
@@ -53,11 +67,13 @@ pub(crate) fn tone_color(t_: &Theme, tone: Tone) -> gpui::Hsla {
 }
 
 /// Width of the usage column of the account rows for a content width (`None`: the meter goes
-/// under the name, the window is too narrow for three columns).
+/// under the name, the window is too narrow for three columns). The drag handle's inset is taken
+/// off first, so the name column keeps the room it had before the handle moved into the flow.
 pub(crate) fn meter_column_w(content_w: f32) -> Option<f32> {
-    if content_w >= 820.0 {
+    let w = content_w - GRIP_INSET;
+    if w >= 820.0 {
         Some(280.0)
-    } else if content_w >= 640.0 {
+    } else if w >= 640.0 {
         Some(220.0)
     } else {
         None
@@ -493,7 +509,7 @@ impl SettingsView {
     }
 
     /// The account rows in the order shown (the live preview order while a row is dragged), in
-    /// one surface divided by hairlines: each row has a drag handle (⋮⋮, shown on hover) on its
+    /// one surface divided by hairlines: each row has a drag handle (⋮⋮, always shown) on its
     /// left edge; the dragged row's slot stays as a quiet empty band and the other rows move
     /// around it as the pointer moves.
     fn account_list(
@@ -570,16 +586,16 @@ impl SettingsView {
                 letters: row.letters,
                 provider: row.provider.clone(),
                 enabled: row.enabled,
-                // Inset from the list on both sides, so the floating copy reads as lifted.
-                width: list_w - 36.0,
+                // Starts at the handle (where the drag picks it up) and keeps the same inset on
+                // the right (1 px list borders), so the floating copy reads as lifted.
+                width: list_w - 2.0 - 2.0 * GRIP_ZONE_LEFT,
+                height: 0.0,
             };
             let body = self.account_row(row, index, &order, meter_w, t_, lang, cx);
-            let group_name = SharedString::from(format!("acct:{id}"));
             let over_id = id.clone();
             let mut slot = div()
                 .id(eid("acct", &id))
                 .relative()
-                .group(group_name.clone())
                 .when(position > 0, |d| d.border_t_1().border_color(t_.border))
                 .on_drag_move(
                     cx.listener(move |this, e: &DragMoveEvent<AccountDrag>, _, cx| {
@@ -595,33 +611,44 @@ impl SettingsView {
                         div()
                             .absolute()
                             .top(px(22.))
-                            .left(px(18.))
+                            .left(px(GRIP_ZONE_LEFT))
                             .child(preview.render_card(mark_for(&preview.provider, cx))),
                     );
                 }
             } else {
                 let view = cx.entity().downgrade();
                 let drag = AccountDrag { id: id.clone() };
+                // The row's height as laid out this frame: the floating copy takes it, so its
+                // grip (centred the same way) does not move when the drag starts.
+                let row_h = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+                let measured = row_h.clone();
                 let handle = div()
                     .id(eid("grip", &id))
                     .absolute()
-                    .left_0()
+                    .left(px(GRIP_ZONE_LEFT))
                     .top_0()
                     .bottom_0()
-                    .w(px(18.))
+                    .w(px(GRIP_ZONE_W))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor(gpui::CursorStyle::ResizeUpDown)
                     .child(
-                        grip(t_)
-                            .opacity(0.)
-                            .group_hover(group_name.clone(), |s| s.opacity(1.)),
+                        gpui::canvas(
+                            move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
                     )
+                    .child(icon(glyph::GRIP, GRIP_ICON, t_.foreground))
                     .on_drag(drag, move |drag: &AccountDrag, _, _, cx| {
                         let id = drag.id.clone();
                         let _ = view.update(cx, |this, cx| this.start_drag(id, cx));
-                        let preview = preview.clone();
+                        let preview = AccountDragPreview {
+                            height: row_h.get(),
+                            ..preview.clone()
+                        };
                         cx.new(|_| preview)
                     });
                 slot = slot.child(body).child(handle);
@@ -923,7 +950,8 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .px(px(ROW_PAD_X))
+            .pl(px(ACCOUNT_PAD_L))
+            .pr(px(ROW_PAD_X))
             .py(px(14.))
             .min_h(px(76.))
             .justify_center()
@@ -2211,7 +2239,9 @@ pub(crate) struct AccountDrag {
     pub id: String,
 }
 
-/// The floating copy of a row that follows the pointer while dragging (popover material).
+/// The floating copy of a row that follows the pointer while dragging (popover material). Its
+/// origin is the handle zone's (GPUI keeps the pick-up offset), so its grip, logo and name sit
+/// where the row's were.
 #[derive(Clone)]
 pub(crate) struct AccountDragPreview {
     theme: Theme,
@@ -2221,20 +2251,45 @@ pub(crate) struct AccountDragPreview {
     provider: ProviderKind,
     enabled: bool,
     width: f32,
+    /// The picked-up row's height (0: unknown, the row minimum).
+    height: f32,
 }
 
 impl AccountDragPreview {
     fn render_card(&self, mark: Option<SharedString>) -> Div {
         let t_ = &self.theme;
+        // Inside the 1 px border: the grip column ends where the row's handle zone does, the
+        // icon at the same whole-pixel offset, then the same gap to the logo.
+        let lead = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(GRIP_GAP))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(GRIP_ZONE_W - 1.))
+                    .pl(px(GRIP_ICON_X - 1.))
+                    .flex()
+                    .items_center()
+                    .child(icon(glyph::GRIP, GRIP_ICON, t_.foreground)),
+            )
+            .child(mark_avatar(t_, self.letters, mark, !self.enabled));
         div()
             .w(px(self.width))
             .opacity(0.94)
             .flex()
             .items_center()
             .gap(px(20.))
-            .px(px(ROW_PAD_X))
+            .pr(px(ROW_PAD_X))
             .py(px(14.))
-            .min_h(px(76.))
+            .map(|d| {
+                if self.height > 0.0 {
+                    d.h(px(self.height))
+                } else {
+                    d.min_h(px(76.))
+                }
+            })
             .rounded(px(widgets::CARD_RADIUS))
             .border_1()
             .border_color(t_.input)
@@ -2242,7 +2297,7 @@ impl AccountDragPreview {
             .shadow_lg()
             .font_family(t_.fonts.text)
             .text_color(t_.foreground)
-            .child(mark_avatar(t_, self.letters, mark, !self.enabled))
+            .child(lead)
             .child(
                 fill_rest(div().flex().items_baseline().gap(px(8.)))
                     .child(
@@ -2271,17 +2326,6 @@ impl gpui::Render for AccountDragPreview {
         let mark = mark_for(&self.provider, cx);
         self.render_card(mark)
     }
-}
-
-/// ⋮⋮ grip: 2 × 3 dots.
-fn grip(t_: &Theme) -> Div {
-    div().flex().gap(px(2.)).children((0..2).map(|_| {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .children((0..3).map(|_| div().size(px(2.5)).rounded_full().bg(t_.muted_foreground)))
-    }))
 }
 
 /// Auto-scroll speed (px per 16 ms frame) for a pointer at `y` in a pane spanning
@@ -2623,7 +2667,53 @@ fn plan_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::autoscroll_speed;
+    use super::*;
+    use codenotch_ui_kit::metrics;
+
+    /// The handle sits where shadcn's dashboard-01 table puts it: a 28 px zone 8 px in (grip
+    /// centre 22 px from the list's inner edge, 23 px from its outer edge), the 12 px icon on a
+    /// whole-pixel offset, 8 px of clear space, then the provider logo at 44 px.
+    #[test]
+    fn account_grip_geometry() {
+        assert_eq!(GRIP_ZONE_LEFT + GRIP_ZONE_W / 2.0, 22.0);
+        assert_eq!(GRIP_ICON_X, 8.0);
+        assert_eq!((GRIP_ZONE_LEFT + GRIP_ICON_X).fract(), 0.0);
+        assert_eq!(ACCOUNT_PAD_L, 44.0);
+        assert_eq!(ACCOUNT_PAD_L - (GRIP_ZONE_LEFT + GRIP_ZONE_W), 8.0);
+        // The floating copy (origin at the zone, 1 px border) puts the icon at the same offset.
+        assert_eq!(1.0 + (GRIP_ICON_X - 1.0), GRIP_ICON_X);
+        assert_eq!(
+            1.0 + (GRIP_ZONE_W - 1.0) + GRIP_GAP,
+            ACCOUNT_PAD_L - GRIP_ZONE_LEFT
+        );
+    }
+
+    /// The usage column only appears when the name column keeps the room it had before the
+    /// handle took its inset (606 px of row content at the 220 px column, 786 px at 280 px), and
+    /// the smallest window still gets the three columns.
+    #[test]
+    fn meter_column_accounts_for_the_grip_inset() {
+        let row_content = |list_w: f32| list_w - 2.0 - ACCOUNT_PAD_L - ROW_PAD_X;
+        for list_w in (300..=1000).map(|w| w as f32) {
+            match meter_column_w(list_w) {
+                Some(280.0) => assert!(row_content(list_w) >= 786.0, "{list_w}"),
+                Some(220.0) => assert!(row_content(list_w) >= 606.0, "{list_w}"),
+                None => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        // Minimum window (sidebar folded to the rail, narrow padding): three columns.
+        let min_list = metrics::SETTINGS_MIN_W
+            - metrics::SETTINGS_SIDEBAR_RAIL_W
+            - 2.0 * metrics::SETTINGS_CONTENT_PAD_NARROW;
+        assert_eq!(meter_column_w(min_list), Some(220.0));
+        // Default window, full sidebar: the wide column.
+        let default_list = (metrics::SETTINGS_W
+            - metrics::SETTINGS_SIDEBAR_W
+            - 2.0 * metrics::SETTINGS_CONTENT_PAD)
+            .min(metrics::SETTINGS_CONTENT_MAX_W);
+        assert_eq!(meter_column_w(default_list), Some(280.0));
+    }
 
     #[test]
     fn autoscroll_only_near_the_pane_edges() {

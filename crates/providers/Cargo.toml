@@ -21,6 +21,8 @@ log.workspace = true
 rusqlite.workspace = true
 # Job objects; DPAPI + BCrypt AES-GCM to read Electron safeStorage (Claude desktop, Cursor).
 windows-sys = { workspace = true, features = ["Win32_System_JobObjects", "Win32_Security_Cryptography"] }
+# Opaque pool keys and cache keys (a hash of the account subject; never a token).
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile.workspace = true

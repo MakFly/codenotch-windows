@@ -332,6 +332,7 @@ pub(crate) fn rate_limited(
         r.plan = prev.plan.clone();
         r.headline_window = prev.headline_window.clone();
         r.weekly_window = prev.weekly_window.clone();
+        r.pool_key = prev.pool_key.clone();
     }
     r.note = Some(note.to_string());
     r.error = Some(format!("{RATE_MARK}{n})"));

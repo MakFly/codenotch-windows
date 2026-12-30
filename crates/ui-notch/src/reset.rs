@@ -77,6 +77,8 @@ pub fn reset_content<Tz: TimeZone>(
     let lang = snap.lang();
     let view = snap.account(account_id);
     let provider = view.map(|v| v.account.provider.clone()).unwrap_or_default();
+    let product =
+        codenotch_core::pool::product_name(&provider, view.and_then(|v| v.reading.as_ref()));
     let w = view
         .and_then(|v| v.reading.as_ref())
         .and_then(|r| r.window(window_id));
@@ -88,11 +90,7 @@ pub fn reset_content<Tz: TimeZone>(
         .and_then(|w| w.remaining_percent())
         .map_or(100.0, f64::round);
     ResetContent {
-        title: tf(
-            lang,
-            "{provider} renewed",
-            &[("provider", provider.display_name())],
-        ),
+        title: tf(lang, "{provider} renewed", &[("provider", product)]),
         subtitle: tf(lang, "{window} renewed", &[("window", &label)]),
         status: tf(
             lang,

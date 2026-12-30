@@ -6,13 +6,14 @@
 
 use crate::i18n::{t, tf};
 use crate::logic::{self, Comparison, PlanOutcome};
+use crate::widgets::{COMBO_MAX_W, COMBO_MIN_W};
 use chrono::{Datelike, NaiveDate};
 use codenotch_core::analytics::{
     dates_between, AnalyticsDetail, SeriesBy, UsageFilter, UsageTotals, DAYS_PER_MONTH,
 };
 use codenotch_core::format;
 use codenotch_core::model::{ProviderKind, TokenCounts};
-use codenotch_core::Lang;
+use codenotch_core::{Lang, RemoteMachine};
 
 /// Series drawn in the chart before the rest is merged into "Others" (one per chart colour).
 pub const CHART_SERIES: usize = 5;
@@ -58,15 +59,33 @@ pub struct StatsUi {
     pub provider: Option<ProviderKind>,
     /// Only with a provider.
     pub model: Option<String>,
+    /// One machine (`""` = this PC, else a remote machine id); `None` = every machine.
+    pub machine: Option<String>,
     pub metric: Metric,
 }
 
 impl StatsUi {
     pub fn filter(&self) -> UsageFilter {
-        match (&self.provider, &self.model) {
+        let f = match (&self.provider, &self.model) {
             (Some(p), Some(m)) => UsageFilter::model(p.clone(), m.clone()),
             (Some(p), None) => UsageFilter::provider(p.clone()),
             _ => UsageFilter::all(),
+        };
+        match &self.machine {
+            Some(m) => f.on_machines([m.clone()]),
+            None => f,
+        }
+    }
+
+    /// Back to every machine when the chosen one is no longer offered (disabled, removed, or no
+    /// remote machine configured any more). `offered`: the ids of [`machine_choices`].
+    pub fn reconcile_machine(&mut self, offered: &[(String, String)]) {
+        if self
+            .machine
+            .as_ref()
+            .is_some_and(|m| !offered.iter().any(|(id, _)| id == m))
+        {
+            self.machine = None;
         }
     }
 
@@ -99,6 +118,54 @@ pub fn providers_of(models: &[(ProviderKind, String)]) -> Vec<ProviderKind> {
     v
 }
 
+/// The machine filter's choices after "All machines": `(id, label)`, this PC first (`""`), then
+/// the enabled remote machines in config order. Empty when no remote machine is configured: the
+/// filter is not shown then.
+pub fn machine_choices(lang: Lang, machines: &[RemoteMachine]) -> Vec<(String, String)> {
+    if machines.is_empty() {
+        return Vec::new();
+    }
+    let mut v = vec![(String::new(), t(lang, "This PC").to_string())];
+    v.extend(
+        machines
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| (m.id.clone(), m.label().to_string())),
+    );
+    v
+}
+
+/// Name of a machine of the filter: "This PC" for `""`, the remote machine's label, else its id.
+pub fn machine_label(lang: Lang, id: &str, machines: &[RemoteMachine]) -> String {
+    if id.is_empty() {
+        return t(lang, "This PC").to_string();
+    }
+    machines
+        .iter()
+        .find(|m| m.id == id)
+        .map_or_else(|| id.to_string(), |m| m.label().to_string())
+}
+
+/// The (provider, model) pairs with usage in the period, on `machine` only when one is chosen
+/// (the provider and model choices follow the machine as the models follow the provider).
+pub fn models_on(d: &AnalyticsDetail, machine: Option<&str>) -> Vec<(ProviderKind, String)> {
+    let all = d.models_in(&d.period_from, &d.today);
+    let Some(machine) = machine else {
+        return all;
+    };
+    all.into_iter()
+        .filter(|(p, m)| {
+            d.facts.iter().any(|f| {
+                f.machine == machine
+                    && &f.provider == p
+                    && &f.model == m
+                    && f.date >= d.period_from
+                    && f.date <= d.today
+            })
+        })
+        .collect()
+}
+
 /// The (provider, model) pairs of `provider` (all of them when `None`).
 pub fn models_of(
     models: &[(ProviderKind, String)],
@@ -115,51 +182,99 @@ pub fn models_of(
 // Formatting
 // ---------------------------------------------------------------------------------------------
 
-/// Token count with the language's decimal mark and unit spacing: "12.4M" (en),
-/// "12,4 M" (fr, narrow no-break space before the unit, like "89 %").
-pub fn tok(lang: Lang, n: u64) -> String {
-    let s = format::tokens(n);
-    if lang != Lang::Fr {
-        return s;
-    }
-    let s = s.replace('.', ",");
-    match s.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => format!("{}\u{202f}{c}", &s[..i]),
-        _ => s,
-    }
-}
-
-/// Compact y-axis figure: "1.5M" / "1,5 M", "250k", "40" (no trailing ",0").
-pub fn tok_axis(lang: Lang, v: f64) -> String {
-    let v = v.max(0.0);
-    let (x, unit) = if v >= 1e9 {
-        (v / 1e9, "B")
-    } else if v >= 1e6 {
+/// `v` scaled to its compact unit: thousands ("k"), millions ("M"), billions ("B", "Md" in
+/// French). The unit is the one the figure reads in once rounded to one decimal, so 999,960
+/// is "1.0M", never "1000.0k".
+fn compact_unit(lang: Lang, v: f64) -> (f64, &'static str) {
+    let billion = if lang == Lang::Fr { "Md" } else { "B" };
+    if v >= 999_950_000.0 {
+        (v / 1e9, billion)
+    } else if v >= 999_950.0 {
         (v / 1e6, "M")
     } else if v >= 1e3 {
         (v / 1e3, "k")
     } else {
         (v, "")
+    }
+}
+
+/// A compact figure with the language's decimal mark and unit spacing: "12.4M" (en), "12,4 M"
+/// (fr, narrow no-break space before the unit, like "89 %"). `trim`: drop a trailing ".0".
+fn compact(lang: Lang, v: f64, trim: bool) -> String {
+    let (x, unit) = compact_unit(lang, v.max(0.0));
+    let mut num = if unit.is_empty() {
+        format!("{:.0}", x.floor())
+    } else {
+        format!("{x:.1}")
     };
-    let mut num = format!("{x:.1}");
-    if num.ends_with(".0") {
+    if trim && num.ends_with(".0") {
         num.truncate(num.len() - 2);
     }
     match lang {
-        Lang::Fr if unit.is_empty() => num.replace('.', ","),
+        Lang::Fr if unit.is_empty() => num,
         Lang::Fr => format!("{}\u{202f}{unit}", num.replace('.', ",")),
         Lang::En => format!("{num}{unit}"),
     }
 }
 
-/// Compact y-axis amount: "$50" / "50 $", with cents only for a fractional value ("$2.50").
+/// Token count: "950", "12.4M", "10.2B" (en); "12,4 M", "10,2 Md" (fr).
+pub fn tok(lang: Lang, n: u64) -> String {
+    compact(lang, n as f64, false)
+}
+
+/// Compact y-axis figure: "1.5M" / "1,5 M", "250k", "40", "12B" / "12 Md" (no trailing ",0").
+pub fn tok_axis(lang: Lang, v: f64) -> String {
+    let v = v.max(0.0);
+    if v < 1e3 {
+        // Fractions only appear on a tiny scale.
+        let mut num = format!("{v:.1}");
+        if num.ends_with(".0") {
+            num.truncate(num.len() - 2);
+        }
+        return if lang == Lang::Fr {
+            num.replace('.', ",")
+        } else {
+            num
+        };
+    }
+    compact(lang, v, true)
+}
+
+/// Compact y-axis amount: "$50" / "50 $", with cents only for a fractional value ("$2.50"),
+/// and in thousands or millions from 10,000 ("$25k", "$1.2M" / "25 k$", "1,2 M$").
 pub fn money_axis(lang: Lang, v: f64) -> String {
     let v = v.max(0.0);
+    if v >= 10_000.0 {
+        let n = compact(lang, v, true);
+        return match lang {
+            Lang::En => format!("${n}"),
+            Lang::Fr => format!("{n}$"),
+        };
+    }
     if (v - v.round()).abs() < 1e-6 {
-        let s = format::money(lang, v.round(), "USD");
-        s.replace(".00", "").replace(",00", "")
+        whole_money(lang, v, "USD")
     } else {
         format::money(lang, v, "USD")
+    }
+}
+
+/// An amount without its cents: "$7,412" / "7 412 $".
+fn whole_money(lang: Lang, v: f64, currency: &str) -> String {
+    let s = format::money(lang, v.round(), currency);
+    match lang {
+        Lang::En => s.replacen(".00", "", 1),
+        Lang::Fr => s.replacen(",00", "", 1),
+    }
+}
+
+/// An amount shown as a figure (overview cells, the page heading, the "By model" rows): with
+/// its cents below 1,000, whole from 1,000 so a large amount stays short ("$7,412" /
+/// "7 412 $", "$12.40").
+pub fn money_figure(lang: Lang, v: f64, currency: &str) -> String {
+    if v.is_finite() && v.abs() >= 1_000.0 {
+        whole_money(lang, v, currency)
+    } else {
+        format::money(lang, v, currency)
     }
 }
 
@@ -448,7 +563,8 @@ pub struct PlanRatio {
 /// provider). Only providers with usage data have a plan price here (see
 /// `logic::comparisons`).
 pub fn plan_ratio(comparisons: &[Comparison], ui: &StatsUi) -> Option<PlanRatio> {
-    if ui.model.is_some() {
+    // Plans are per provider and per account, never per model or per machine.
+    if ui.model.is_some() || ui.machine.is_some() {
         return None;
     }
     let lines: Vec<&Comparison> = comparisons
@@ -516,8 +632,8 @@ pub fn delta_line(lang: Lang, delta: Option<f64>, days: u32) -> Option<String> {
 /// The six cells of the overview, in reading order: API-equivalent cost, monthly projection,
 /// tokens, sessions, cache hit rate, active days. `fx`: USD → EUR.
 pub fn overview_cells(lang: Lang, k: &Kpis, fx: f64) -> Vec<Cell> {
-    let usd = |v: f64| format::money(lang, v, "USD");
-    let eur = |v: f64| format::money(lang, v * fx, "EUR");
+    let usd = |v: f64| money_figure(lang, v, "USD");
+    let eur = |v: f64| money_figure(lang, v * fx, "EUR");
     let unpriced = k.totals.unpriced_tokens;
     let tk = k.totals.tokens;
     let days = k.period_days;
@@ -588,7 +704,7 @@ pub fn overview_cells(lang: Lang, k: &Kpis, fx: f64) -> Vec<Cell> {
     };
     let sessions = Cell {
         label: t(lang, "Sessions").to_string(),
-        value: k.totals.sessions.to_string(),
+        value: logic::count_text(lang, u64::from(k.totals.sessions)),
         caption: k.tokens_per_session.map(|n| {
             tf(
                 lang,
@@ -741,6 +857,98 @@ pub fn uncompared_caption(lang: Lang, providers: &[ProviderKind]) -> Option<Stri
             &[("names", &names.join(", "))],
         )),
     }
+}
+
+/// The caption under the "Plans" section about machines: with one machine chosen in the filter,
+/// that the comparison still covers every machine sharing these plans (subscriptions are per
+/// account); with every machine, the enabled machines left out because they use other
+/// subscriptions (`samePlans` off). `None` without remote machines.
+pub fn plans_machine_caption(
+    lang: Lang,
+    ui: &StatsUi,
+    machines: &[RemoteMachine],
+) -> Option<String> {
+    if machines.is_empty() {
+        return None;
+    }
+    if ui.machine.is_some() {
+        return Some(
+            t(
+                lang,
+                "Subscriptions are per account, not per machine: this comparison always covers every machine that shares these plans.",
+            )
+            .to_string(),
+        );
+    }
+    let names: Vec<&str> = machines
+        .iter()
+        .filter(|m| m.enabled && !m.same_plans)
+        .map(|m| m.label())
+        .collect();
+    match names.len() {
+        0 => None,
+        1 => Some(tf(
+            lang,
+            "{names} uses other subscriptions, so it is not in this comparison.",
+            &[("names", names[0])],
+        )),
+        _ => Some(tf(
+            lang,
+            "{names} use other subscriptions, so they are not in this comparison.",
+            &[("names", &names.join(", "))],
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filters row
+// ---------------------------------------------------------------------------------------------
+
+/// Space between two controls of the filters row.
+pub const FILTER_GAP: f32 = 8.0;
+/// Average advance of a 14 px Segoe UI character (labels of the filters row), on the generous
+/// side so an estimate errs towards folding.
+const CHAR_W: f32 = 7.5;
+/// Horizontal room of a select besides its label: 12 px left padding, 8 px gap, 14 px chevron,
+/// 10 px right padding, 2 px border.
+const SELECT_CHROME_W: f32 = 46.0;
+/// A toggle group's chip padding (12 px each side) and the well's inset (2 px each side).
+const SEGMENT_PAD_W: f32 = 24.0;
+const SEGMENT_INSET_W: f32 = 4.0;
+
+/// Estimated width of a label at 14 px.
+pub fn label_w(label: &str) -> f32 {
+    label.chars().count() as f32 * CHAR_W
+}
+
+/// Estimated width of a select listing `labels` (it sizes to its longest choice, within
+/// [`COMBO_MIN_W`] ..= [`COMBO_MAX_W`]).
+pub fn select_w(labels: &[String]) -> f32 {
+    let widest = labels.iter().map(|l| label_w(l)).fold(0.0, f32::max);
+    (widest + SELECT_CHROME_W).clamp(COMBO_MIN_W, COMBO_MAX_W)
+}
+
+/// Estimated width of a toggle group of `labels`.
+pub fn segmented_w(labels: &[String]) -> f32 {
+    let chips: f32 = labels.iter().map(|l| label_w(l) + SEGMENT_PAD_W).sum();
+    SEGMENT_INSET_W + chips + 2.0 * labels.len().saturating_sub(1) as f32
+}
+
+/// Whether the period shows as a select rather than a toggle group: in a narrow window (as
+/// before), and whenever the toggle group and the selects (provider, model, machine) would not
+/// fit on one line of `content_w`. Folded, the period takes a select's minimum width and the
+/// selects wrap under it (still right-aligned) if they still do not fit.
+pub fn period_folds(
+    content_w: f32,
+    narrow: bool,
+    period: &[String],
+    selects: &[Vec<String>],
+) -> bool {
+    if narrow {
+        return true;
+    }
+    let selects_w: f32 = selects.iter().map(|s| select_w(s) + FILTER_GAP).sum();
+    segmented_w(period) + selects_w > content_w
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1109,6 +1317,7 @@ mod tests {
 
     fn fact(date: &str, p: ProviderKind, model: &str, input: u64, cost: f64) -> UsageFact {
         UsageFact {
+            machine: String::new(),
             date: date.into(),
             provider: p,
             model: model.into(),
@@ -1139,6 +1348,7 @@ mod tests {
             ],
             hours: vec![
                 HourCell {
+                    machine: String::new(),
                     provider: ProviderKind::Claude,
                     model: "opus".into(),
                     weekday: 1,
@@ -1147,6 +1357,7 @@ mod tests {
                     ..Default::default()
                 },
                 HourCell {
+                    machine: String::new(),
                     provider: ProviderKind::Codex,
                     model: "gpt".into(),
                     weekday: 2,
@@ -1157,6 +1368,7 @@ mod tests {
             ],
             sessions: vec![
                 SessionFact {
+                    machine: String::new(),
                     provider: ProviderKind::Claude,
                     activity: vec![SessionActivity {
                         date: "2026-11-10".into(),
@@ -1164,6 +1376,7 @@ mod tests {
                     }],
                 },
                 SessionFact {
+                    machine: String::new(),
                     provider: ProviderKind::Codex,
                     activity: vec![SessionActivity {
                         date: "2026-11-11".into(),
@@ -1197,6 +1410,7 @@ mod tests {
         let mut ui = StatsUi {
             provider: Some(ProviderKind::Claude),
             model: Some("opus".into()),
+            machine: None,
             metric: Metric::Tokens,
         };
         assert_eq!(
@@ -1215,6 +1429,331 @@ mod tests {
         assert_eq!(ui.provider, None);
         assert_eq!(ui.filter(), UsageFilter::all());
         assert_eq!(ui.metric, Metric::Tokens, "the metric is kept");
+    }
+
+    fn machine(id: &str, name: &str, host: &str) -> RemoteMachine {
+        let mut m = RemoteMachine::new(name, host);
+        m.id = id.into();
+        m
+    }
+
+    /// [`detail`] plus a remote machine "m-box" with its own Claude (opus) and Codex (gpt-r)
+    /// usage in the period.
+    fn detail_with_remote() -> AnalyticsDetail {
+        let mut d = detail();
+        for (date, p, model, input, cost) in [
+            ("2026-11-11", ProviderKind::Claude, "opus", 40, 4.0),
+            ("2026-11-12", ProviderKind::Codex, "gpt-r", 20, 1.0),
+        ] {
+            let mut f = fact(date, p.clone(), model, input, cost);
+            f.machine = "m-box".into();
+            d.facts.push(f);
+            d.sessions.push(SessionFact {
+                machine: "m-box".into(),
+                provider: p.clone(),
+                activity: vec![SessionActivity {
+                    date: date.into(),
+                    model: model.into(),
+                }],
+            });
+            d.hours.push(HourCell {
+                machine: "m-box".into(),
+                provider: p,
+                model: model.into(),
+                weekday: 3,
+                hour: 21,
+                tokens: input * 2,
+                ..Default::default()
+            });
+        }
+        d
+    }
+
+    #[test]
+    fn machine_filter_narrows_every_figure_and_the_choices() {
+        let d = detail_with_remote();
+        let mut ui = StatsUi::default();
+        let all = kpis(&d, &ui.filter());
+        assert_eq!(all.totals.tokens.total(), 220);
+        ui.machine = Some("m-box".into());
+        assert_eq!(ui.filter(), UsageFilter::all().on_machines(["m-box"]));
+        let k = kpis(&d, &ui.filter());
+        assert_eq!(k.totals.tokens.total(), 120);
+        assert_eq!(k.totals.sessions, 2);
+        assert!((k.totals.cost_usd - 5.0).abs() < 1e-9);
+        assert_eq!((k.peak_weekday, k.peak_hour), (Some(3), Some(21)));
+        // Chart, shares and the heat grid follow the same filter.
+        let c = chart_data(&d, &ui, "Sessions", "Others");
+        let total: f64 = c.series.iter().flat_map(|s| s.1.iter()).sum();
+        assert!((total - 5.0).abs() < 1e-9);
+        let shares = model_shares(&d, &ui.filter());
+        assert_eq!(
+            shares.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+            ["opus", "gpt-r"]
+        );
+        let heat: u64 = d
+            .heatmap(&ui.filter())
+            .iter()
+            .map(|(_, t)| t.tokens.total())
+            .sum();
+        assert_eq!(heat, 120);
+        // This PC only.
+        ui.machine = Some(String::new());
+        assert_eq!(kpis(&d, &ui.filter()).totals.tokens.total(), 100);
+
+        // The provider and model choices follow the machine.
+        let here = models_on(&d, Some(""));
+        assert!(here.iter().all(|(_, m)| m != "gpt-r"));
+        assert_eq!(here.len(), 3);
+        let remote = models_on(&d, Some("m-box"));
+        assert_eq!(
+            remote,
+            vec![
+                (ProviderKind::Claude, "opus".to_string()),
+                (ProviderKind::Codex, "gpt-r".to_string())
+            ]
+        );
+        assert_eq!(models_on(&d, None).len(), 4);
+        let mut ui = StatsUi {
+            provider: Some(ProviderKind::Claude),
+            model: Some("sonnet".into()),
+            machine: Some("m-box".into()),
+            ..Default::default()
+        };
+        ui.reconcile(&remote);
+        assert_eq!(
+            (ui.provider.clone(), ui.model.clone()),
+            (Some(ProviderKind::Claude), None),
+            "sonnet never ran on m-box"
+        );
+    }
+
+    #[test]
+    fn machine_choices_and_fallback() {
+        assert!(machine_choices(Lang::En, &[]).is_empty(), "no filter");
+        let mut off = machine("m-off", "", "off@host");
+        off.enabled = false;
+        let machines = vec![
+            machine("m-box", "build box", "me@box"),
+            off,
+            machine("m-dev", "", "dev"),
+        ];
+        let choices = machine_choices(Lang::Fr, &machines);
+        assert_eq!(
+            choices,
+            vec![
+                (String::new(), "Ce PC".to_string()),
+                ("m-box".to_string(), "build box".to_string()),
+                ("m-dev".to_string(), "dev".to_string()),
+            ]
+        );
+        assert_eq!(machine_label(Lang::En, "", &machines), "This PC");
+        assert_eq!(machine_label(Lang::En, "m-dev", &machines), "dev");
+        assert_eq!(machine_label(Lang::En, "m-gone", &machines), "m-gone");
+        let mut ui = StatsUi {
+            machine: Some("m-box".into()),
+            ..Default::default()
+        };
+        ui.reconcile_machine(&choices);
+        assert_eq!(ui.machine.as_deref(), Some("m-box"));
+        // Disabled or removed: back to every machine.
+        for gone in ["m-off", "m-gone"] {
+            ui.machine = Some(gone.into());
+            ui.reconcile_machine(&choices);
+            assert_eq!(ui.machine, None, "{gone}");
+        }
+        // This PC stays while a machine is configured, not once the last one is removed.
+        ui.machine = Some(String::new());
+        ui.reconcile_machine(&choices);
+        assert_eq!(ui.machine.as_deref(), Some(""));
+        ui.reconcile_machine(&machine_choices(Lang::En, &[]));
+        assert_eq!(ui.machine, None);
+    }
+
+    #[test]
+    fn plans_follow_the_account_not_the_machine() {
+        let line = Comparison {
+            provider: ProviderKind::Claude,
+            tokens: 0,
+            sessions: 0,
+            api_usd: 60.0,
+            api_eur: 60.0,
+            plan_eur: Some(20.0),
+            list_price: false,
+            unpriced_tokens: 0,
+        };
+        let mut ui = StatsUi::default();
+        assert!(plan_ratio(std::slice::from_ref(&line), &ui).is_some());
+        ui.machine = Some("m-box".into());
+        assert_eq!(plan_ratio(std::slice::from_ref(&line), &ui), None);
+        ui.machine = Some(String::new());
+        assert_eq!(plan_ratio(std::slice::from_ref(&line), &ui), None);
+
+        let mut other = machine("m-other", "lab", "lab");
+        other.same_plans = false;
+        let mut off = machine("m-off", "old", "old");
+        off.same_plans = false;
+        off.enabled = false;
+        let shared = machine("m-box", "box", "box");
+        assert_eq!(plans_machine_caption(Lang::En, &ui, &[]), None);
+        // One machine chosen: the comparison still covers every machine on these plans.
+        assert_eq!(
+            plans_machine_caption(Lang::En, &ui, std::slice::from_ref(&shared)).as_deref(),
+            Some("Subscriptions are per account, not per machine: this comparison always covers every machine that shares these plans.")
+        );
+        // Every machine: the ones on other subscriptions (enabled) are named.
+        let all = StatsUi::default();
+        assert_eq!(
+            plans_machine_caption(Lang::En, &all, &[shared.clone(), off.clone()]),
+            None
+        );
+        assert_eq!(
+            plans_machine_caption(Lang::En, &all, &[shared.clone(), other.clone(), off]).as_deref(),
+            Some("lab uses other subscriptions, so it is not in this comparison.")
+        );
+        let mut second = other.clone();
+        second.name = "ci".into();
+        assert_eq!(
+            plans_machine_caption(Lang::Fr, &all, &[other, second]).as_deref(),
+            Some("lab, ci utilisent d'autres abonnements : elles ne sont pas dans cette comparaison.")
+        );
+    }
+
+    #[test]
+    fn filters_row_folds_the_period_when_it_would_not_fit() {
+        use codenotch_ui_kit::metrics::*;
+        let labels = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let period = labels(&["90 d", "30 d", "7 d"]);
+        let providers = labels(&["All providers", "Claude", "Codex"]);
+        let models = labels(&["All models", "claude-sonnet-4-5", "gpt-5.2-codex"]);
+        let machines = labels(&["All machines", "This PC", "build-server"]);
+        let fr_machines = labels(&["Toutes les machines", "Ce PC", "build-server"]);
+        let two = vec![providers.clone(), models.clone()];
+        let three = vec![providers.clone(), models.clone(), machines.clone()];
+        let three_fr = vec![providers.clone(), models.clone(), fr_machines];
+
+        // Widths stay within the select's range; a long model name is cut at the maximum.
+        assert_eq!(select_w(&labels(&["7 d"])), COMBO_MIN_W);
+        assert_eq!(select_w(&labels(&[&"m".repeat(80)])), COMBO_MAX_W);
+        assert!(segmented_w(&period) > COMBO_MIN_W);
+
+        // Default window, full sidebar: everything on one line, the period as a toggle group.
+        let default_w = (SETTINGS_W - SETTINGS_SIDEBAR_W - 2.0 * SETTINGS_CONTENT_PAD)
+            .min(SETTINGS_STATS_MAX_W);
+        assert!(!period_folds(default_w, false, &period, &two));
+        assert!(!period_folds(default_w, false, &period, &three));
+        assert!(!period_folds(default_w, false, &period, &three_fr));
+        // The smallest wide window (sidebar open): the third select folds the period.
+        let wide_min = SETTINGS_AUTO_COLLAPSE_W - SETTINGS_SIDEBAR_W - 2.0 * SETTINGS_CONTENT_PAD;
+        assert!(period_folds(wide_min, false, &period, &three));
+        // A narrow window always folds it, as before.
+        assert!(period_folds(2000.0, true, &period, &two));
+        // Folded, every control fits the narrowest page (sidebar expanded over a minimum
+        // window): the selects wrap, none is wider than the line.
+        let narrowest = SETTINGS_MIN_W - SETTINGS_SIDEBAR_W - 2.0 * SETTINGS_CONTENT_PAD_NARROW;
+        assert!(period_folds(narrowest, false, &period, &three));
+        for s in &three_fr {
+            assert!(select_w(s) <= narrowest, "{s:?}");
+        }
+        assert!(COMBO_MIN_W + FILTER_GAP + select_w(&providers) <= narrowest);
+    }
+
+    #[test]
+    fn large_figures_stay_compact() {
+        // Tokens: billions read "B" in English, "Md" (milliards) in French.
+        assert_eq!(tok(Lang::En, 12_345_678_901), "12.3B");
+        assert_eq!(tok(Lang::Fr, 12_345_678_901), "12,3\u{202f}Md");
+        assert_eq!(tok(Lang::En, 2_000_000_000_000), "2000.0B");
+        // The unit follows the rounded figure: never "1000.0k" or "1000.0M".
+        assert_eq!(tok(Lang::En, 999_960), "1.0M");
+        assert_eq!(tok(Lang::En, 999_940), "999.9k");
+        assert_eq!(tok(Lang::En, 999_960_000), "1.0B");
+        assert_eq!(tok(Lang::Fr, 999_960_000), "1,0\u{202f}Md");
+        assert_eq!(tok(Lang::En, 1_000), "1.0k");
+        assert_eq!(tok(Lang::En, 999), "999");
+        assert_eq!(tok_axis(Lang::En, 20_000_000_000.0), "20B");
+        assert_eq!(tok_axis(Lang::Fr, 2_500_000_000.0), "2,5\u{202f}Md");
+        assert_eq!(tok_axis(Lang::En, 0.5), "0.5");
+        assert_eq!(tok_axis(Lang::Fr, 0.5), "0,5");
+        // Amounts: whole from 1,000 as figures, compact from 10,000 on an axis.
+        assert_eq!(money_figure(Lang::En, 7_412.38, "USD"), "$7,412");
+        assert_eq!(money_figure(Lang::Fr, 7_412.38, "USD"), "7\u{a0}412 $");
+        assert_eq!(money_figure(Lang::Fr, 31_872.9, "EUR"), "31\u{a0}873 €");
+        assert_eq!(money_figure(Lang::En, 12.4, "USD"), "$12.40");
+        assert_eq!(money_figure(Lang::En, 999.99, "USD"), "$999.99");
+        assert_eq!(money_axis(Lang::En, 2_500.0), "$2,500");
+        assert_eq!(money_axis(Lang::En, 25_000.0), "$25k");
+        assert_eq!(money_axis(Lang::En, 12_500.0), "$12.5k");
+        assert_eq!(money_axis(Lang::Fr, 1_200_000.0), "1,2\u{202f}M$");
+
+        // The overview of a heavy week: every value short enough for a cell.
+        let k = Kpis {
+            period_days: 7,
+            totals: UsageTotals {
+                tokens: TokenCounts {
+                    input: 210_000_000,
+                    output: 48_000_000,
+                    cache_read: 11_900_000_000,
+                    cache_write: 330_000_000,
+                },
+                cost_usd: 7_412.38,
+                unpriced_tokens: 0,
+                sessions: 2_417,
+            },
+            monthly_projection: 7_412.38 / 7.0 * DAYS_PER_MONTH,
+            tokens_per_session: Some(5_000_000),
+            cache_rate: Some(0.95),
+            active_days: 7,
+            cost_per_active_day: Some(7_412.38 / 7.0),
+            ..Default::default()
+        };
+        for lang in [Lang::En, Lang::Fr] {
+            let cells = overview_cells(lang, &k, 0.9);
+            for c in &cells {
+                assert!(c.value.chars().count() <= 10, "{lang:?} {:?}", c.value);
+            }
+        }
+        let en = overview_cells(Lang::En, &k, 0.9);
+        assert_eq!(en[0].value, "$7,412");
+        assert_eq!(en[0].caption.as_deref(), Some("€6,671"));
+        assert_eq!(en[1].value, "$32,230");
+        assert_eq!(en[2].value, "12.5B");
+        assert_eq!(en[2].caption.as_deref(), Some("210.0M input, 48.0M output"));
+        assert_eq!(en[3].value, "2,417");
+        let fr = overview_cells(Lang::Fr, &k, 0.9);
+        assert_eq!(fr[0].value, "7\u{a0}412 $");
+        assert_eq!(fr[2].value, "12,5\u{202f}Md");
+        assert_eq!(fr[3].value, "2\u{a0}417");
+        assert_eq!(
+            fr[4].caption.as_deref(),
+            Some("11,9\u{202f}Md en lecture, 330,0\u{202f}M en écriture")
+        );
+    }
+
+    #[test]
+    fn demo_machine_works_in_the_filter() {
+        let snap = codenotch_core::Snapshot::demo_at(1_800_000_000);
+        let machines = &snap.config.settings.remote_machines;
+        let choices = machine_choices(Lang::En, machines);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(
+            choices[1],
+            (
+                codenotch_core::demo::ids::REMOTE_DEV.to_string(),
+                "dev".to_string()
+            )
+        );
+        let d = &snap.analytics.as_ref().expect("demo analytics").detail;
+        let ui = StatsUi {
+            machine: Some(choices[1].0.clone()),
+            ..Default::default()
+        };
+        let dev = kpis(d, &ui.filter());
+        let all = kpis(d, &StatsUi::default().filter());
+        assert!(dev.totals.tokens.total() > 0);
+        assert!(dev.totals.tokens.total() < all.totals.tokens.total());
+        let models = models_on(d, ui.machine.as_deref());
+        assert!(!models.is_empty() && models.len() < models_on(d, None).len());
     }
 
     #[test]
@@ -1493,6 +2032,7 @@ mod tests {
         // Some tokens unpriced, nothing priced: the cost is unknown, not zero.
         let mut d = detail();
         d.facts = vec![UsageFact {
+            machine: String::new(),
             unpriced_tokens: 20,
             ..fact("2026-11-11", ProviderKind::Codex, "gpt-x", 10, 0.0)
         }];

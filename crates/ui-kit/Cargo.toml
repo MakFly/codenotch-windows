@@ -24,3 +24,5 @@ log.workspace = true
 [dev-dependencies]
 # Parses the bundled icons and provider marks in tests (the same version GPUI renders with).
 usvg = { version = "0.45", default-features = false }
+# Rasterises the drag handle icon in a test (already built for GPUI, same version).
+resvg = { version = "0.45", default-features = false }

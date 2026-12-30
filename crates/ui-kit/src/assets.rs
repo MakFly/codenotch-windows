@@ -1,10 +1,14 @@
-//! Bundled UI assets: the Inter typeface and the Lucide icons the windows draw.
+//! Bundled UI assets: the Inter typeface and the icons the windows draw (Lucide, plus one
+//! Tabler icon).
 //!
 //! * Inter (variable, SIL Open Font License 1.1, `assets/fonts/OFL.txt`) is registered with
 //!   GPUI's text system by [`register_fonts`]; every window's text uses it (family
 //!   [`INTER`]), with Segoe UI as the fallback when registration fails.
 //! * Lucide icons (ISC License, `assets/icons/LICENSE-LUCIDE`), only the ones drawn, served
 //!   under [`ICON_PREFIX`] by [`load_icon`] (the app's asset source calls it first).
+//! * One Tabler icon (MIT License, `assets/icons/LICENSE-TABLER`): `grip-vertical`, the drag
+//!   handle of the account rows, served the same way. Its six dots are filled 2-unit circles
+//!   instead of Tabler's 1-unit circles stroked 2 wide (the same discs, drawn evenly at 12 px).
 
 use std::borrow::Cow;
 
@@ -16,7 +20,8 @@ pub const ICON_PREFIX: &str = "icons/";
 
 const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 
-/// Lucide 1.43.0 icons, by file name.
+/// Bundled icons, by file name: Lucide 1.43.0, except `grip-vertical` (Tabler Icons 3.64.0,
+/// outline, dots filled instead of stroked).
 const ICONS: &[(&str, &[u8])] = &[
     ("bell", include_bytes!("../assets/icons/bell.svg")),
     (
@@ -38,6 +43,10 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     ("download", include_bytes!("../assets/icons/download.svg")),
     ("ellipsis", include_bytes!("../assets/icons/ellipsis.svg")),
+    (
+        "grip-vertical",
+        include_bytes!("../assets/icons/grip-vertical.svg"),
+    ),
     ("palette", include_bytes!("../assets/icons/palette.svg")),
     (
         "panel-left",
@@ -85,7 +94,7 @@ pub fn icon_path(name: &str) -> gpui::SharedString {
 mod tests {
     use super::*;
 
-    /// Icon size in the windows (px) and the Lucide grid it is drawn from.
+    /// Icon size in the windows (px), drawn from the icons' 24-unit grid.
     const ICON_PX: f32 = 16.0;
 
     #[test]
@@ -94,7 +103,8 @@ mod tests {
             assert_eq!(load_icon(&icon_path(name)), Some(*bytes), "{name}");
             let tree = usvg::Tree::from_data(bytes, &usvg::Options::default())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
-            // 24-unit Lucide grid, drawn into a whole-pixel 16 px box at a whole-pixel origin.
+            // 24-unit grid (Lucide and Tabler), drawn into a whole-pixel 16 px box at a
+            // whole-pixel origin.
             assert_eq!(
                 (tree.size().width(), tree.size().height()),
                 (24.0, 24.0),
@@ -106,6 +116,97 @@ mod tests {
         }
         assert_eq!(load_icon("icons/missing.svg"), None);
         assert_eq!(load_icon("codenotch-glyphs/claude.svg"), None);
+    }
+
+    /// The drag handle at its drawn size (12 px, shadcn's `size-3`), rasterised the way GPUI's
+    /// SVG renderer does: six equal 2 px dots, centres at x 4.5 | 7.5 and y 2.5 | 6 | 9.5, the
+    /// two columns and the top / bottom rows identical, nothing else drawn (Tabler's transparent
+    /// `M0 0h24v24H0z` frame stays invisible). Tabler draws each dot as a 1-unit circle stroked
+    /// 2 units wide; tiny-skia rasterises that lopsided at 12 px (one side 128, the other 82),
+    /// hence the bundled copy fills 2-unit circles: the same discs.
+    #[test]
+    fn grip_vertical_draws_six_equal_dots_at_12_px() {
+        const PX: u32 = 12;
+        let bytes = load_icon(&icon_path("grip-vertical")).expect("bundled");
+        let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(PX, PX).unwrap();
+        let scale = PX as f32 / tree.size().width();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+        let a = |x: usize, y: usize| pixmap.pixels()[y * PX as usize + x].alpha();
+
+        // Nothing outside the dots: the outer frame, the band between rows, the corners.
+        let ink_cols = 3..=8;
+        let ink_rows = [1, 2, 3, 5, 6, 8, 9, 10];
+        for y in 0..PX as usize {
+            for x in 0..PX as usize {
+                if !ink_cols.contains(&x) || !ink_rows.contains(&y) {
+                    assert_eq!(a(x, y), 0, "ink at ({x}, {y})");
+                }
+            }
+        }
+        // Columns identical (the right one is the left one 3 px over), top and bottom rows
+        // identical (7 px apart); each also mirrors the other within one alpha level (the 4x
+        // supersampling of tiny-skia's anti-aliasing rounds the two halves of a disc apart).
+        for y in 0..PX as usize {
+            for x in 3..=5 {
+                assert_eq!(a(x, y), a(x + 3, y), "columns differ at ({x}, {y})");
+                assert!(
+                    a(x, y).abs_diff(a(11 - x, y)) <= 1,
+                    "not mirrored at ({x}, {y})"
+                );
+            }
+        }
+        for y in 1..=3 {
+            for x in 0..PX as usize {
+                assert_eq!(a(x, y), a(x, y + 7), "rows differ at ({x}, {y})");
+                assert!(
+                    a(x, y).abs_diff(a(x, 11 - y)) <= 1,
+                    "not mirrored at ({x}, {y})"
+                );
+            }
+        }
+        // Six dots of the same ink (a 2 px disc each) at the expected centres.
+        let dots = [
+            (4.5, 2.5),
+            (7.5, 2.5),
+            (4.5, 6.0),
+            (7.5, 6.0),
+            (4.5, 9.5),
+            (7.5, 9.5),
+        ];
+        let disc = std::f32::consts::PI * 255.0;
+        for (cx, cy) in dots {
+            let (mut ink, mut mx, mut my) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for y in 0..PX as usize {
+                for x in 0..PX as usize {
+                    let (px_cx, px_cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                    if (px_cx - cx).abs() < 1.6 && (px_cy - cy).abs() < 1.6 {
+                        let v = f32::from(a(x, y));
+                        ink += v;
+                        mx += v * px_cx;
+                        my += v * px_cy;
+                    }
+                }
+            }
+            assert!(
+                (ink / disc - 1.0).abs() < 0.05,
+                "dot ({cx}, {cy}) ink {ink}"
+            );
+            assert!(
+                (mx / ink - cx).abs() < 0.05,
+                "dot ({cx}, {cy}) x {}",
+                mx / ink
+            );
+            assert!(
+                (my / ink - cy).abs() < 0.05,
+                "dot ({cx}, {cy}) y {}",
+                my / ink
+            );
+        }
     }
 
     #[test]
