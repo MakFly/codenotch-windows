@@ -25,6 +25,7 @@
 mod i18n;
 mod logic;
 mod pages;
+mod pages_remote;
 mod pages_stats;
 mod pages_teams;
 mod stats;

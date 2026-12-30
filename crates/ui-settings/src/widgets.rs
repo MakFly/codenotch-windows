@@ -69,8 +69,8 @@ pub fn tabular(t: &Theme) -> Font {
     }
 }
 
-/// Lucide icon names (bundled by `codenotch_ui_kit::assets`), and the Segoe glyphs kept for
-/// the native window caption buttons.
+/// Bundled icon names (`codenotch_ui_kit::assets`: Lucide, plus Tabler's grip), and the Segoe
+/// glyphs kept for the native window caption buttons.
 pub mod glyph {
     pub const ACCOUNTS: &str = "user-round";
     pub const APPEARANCE: &str = "palette";
@@ -87,6 +87,8 @@ pub mod glyph {
     pub const ERROR: &str = "circle-alert";
     pub const REFRESH: &str = "refresh-cw";
     pub const SIDEBAR: &str = "panel-left";
+    /// The account rows' drag handle (Tabler `grip-vertical`, as in shadcn's tables).
+    pub const GRIP: &str = "grip-vertical";
     /// Segoe Fluent Icons code points of the caption buttons.
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";
@@ -94,7 +96,7 @@ pub mod glyph {
     pub const CLOSE: &str = "\u{E8BB}";
 }
 
-/// A Lucide icon, `size` px square, in `color` (an SVG takes no colour from its parent: give
+/// A bundled icon, `size` px square, in `color` (an SVG takes no colour from its parent: give
 /// it a `group_hover` to follow a hovered row).
 pub fn icon(name: &str, size: f32, color: Hsla) -> gpui::Svg {
     gpui::svg()
@@ -852,6 +854,8 @@ pub enum MenuEntry {
         destructive: bool,
         /// Tooltip (why a disabled entry is disabled).
         hint: Option<SharedString>,
+        /// A check item: `Some(on)` draws the check mark on the right while on.
+        checked: Option<bool>,
     },
     Separator,
 }
@@ -868,6 +872,24 @@ impl MenuEntry {
             on_click: Rc::new(on_click),
             destructive: false,
             hint: None,
+            checked: None,
+        }
+    }
+
+    /// A check item (shadcn's `DropdownMenuCheckboxItem`): the check mark on the right while
+    /// `on`; a click flips it (`on_click` gets the new value).
+    pub fn check(
+        label: impl Into<SharedString>,
+        on: bool,
+        on_click: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        MenuEntry::Item {
+            label: label.into(),
+            disabled: false,
+            on_click: Rc::new(move |window, cx| on_click(!on, window, cx)),
+            destructive: false,
+            hint: None,
+            checked: Some(on),
         }
     }
 
@@ -884,6 +906,7 @@ impl MenuEntry {
             on_click: Rc::new(on_click),
             destructive: true,
             hint,
+            checked: None,
         }
     }
 }
@@ -1004,11 +1027,25 @@ impl RenderOnce for MoreMenu {
                         on_click,
                         destructive,
                         hint,
+                        checked,
                     } => {
                         let close = open_state.clone();
                         list = list.child(
                             popover_item(&t, child_id(&self.id, format!("item{i}")))
-                                .pr(px(24.))
+                                // A check item keeps room for its mark (as the select's list).
+                                .pr(px(if checked.is_some() { 32. } else { 24. }))
+                                .when(checked == Some(true), |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(8.))
+                                            .top_0()
+                                            .bottom_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(icon(glyph::CHECK, ICON, t.foreground)),
+                                    )
+                                })
                                 .map(|d| {
                                     if disabled {
                                         d.opacity(0.5)

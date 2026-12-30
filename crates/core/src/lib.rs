@@ -16,6 +16,8 @@
 //! | [`forecast`] | when a window runs out / percent at reset, from its history and the activity profile |
 //! | [`format`] | percent, reset countdown, age, colour [`Grade`] |
 //! | [`logging`] | small rotating file logger in `<data dir>\logs\`, [`logging::redact`] |
+//! | [`pool`] | accounts reading the same usage pool (Grok Build seen from the CLI and the desktop app): shown once |
+//! | [`remote`] | remote machines (Analytics over SSH): per-machine status, test result, error messages |
 //! | [`demo`] | [`Snapshot::demo`] with every state, [`Snapshot::demo_for`] the detected providers |
 //!
 //! Conventions (binding for every crate):
@@ -36,7 +38,9 @@ pub mod i18n;
 pub mod logging;
 pub mod model;
 pub mod paths;
+pub mod pool;
 pub mod provider;
+pub mod remote;
 pub mod secrets;
 pub mod state;
 pub mod system;
@@ -47,9 +51,9 @@ pub use analytics::{
     HOURLY_EXPORT_DAYS,
 };
 pub use config::{
-    teams_available_with, Account, ColorTransition, Config, Edge, NotchSize, Settings, ShowMode,
-    TaskbarMode, ThemeMode, UpdateMode, WeeklyRing, WidgetPlacement, DEFAULT_UPDATE_MANIFEST_URL,
-    TEAMS_OFFICIAL_ORIGIN,
+    is_safe_remote_id, teams_available_with, validate_ssh_host, Account, ColorTransition, Config,
+    Edge, NotchSize, RemoteMachine, Settings, ShowMode, SshHostError, TaskbarMode, ThemeMode,
+    UpdateMode, WeeklyRing, WidgetPlacement, DEFAULT_UPDATE_MANIFEST_URL, TEAMS_OFFICIAL_ORIGIN,
 };
 pub use error::{Error, Result};
 pub use format::Grade;
@@ -64,6 +68,9 @@ pub use model::{
 };
 pub use paths::Paths;
 pub use provider::{Env, FetchContext, LocalIdentity, Provider};
+pub use remote::{
+    RemoteErrorKind, RemoteState, RemoteStatus, RemoteTest, RemoteTestReport, RemoteTestState,
+};
 pub use secrets::{MemorySecrets, NoSecrets, SecretKey, SecretStore, SecretValue, SecretsPresent};
 pub use state::PersistedState;
 pub use system::{NoopSystem, SystemActions};

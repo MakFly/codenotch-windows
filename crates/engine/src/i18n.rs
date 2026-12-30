@@ -43,6 +43,14 @@ pub static FR: &[(&str, &str)] = &[
         "Réglages non enregistrés : deux comptes ont le même identifiant.",
     ),
     (
+        "Settings not saved: a remote machine has an invalid id.",
+        "Réglages non enregistrés : une machine distante a un identifiant invalide.",
+    ),
+    (
+        "Settings not saved: two remote machines share the same id.",
+        "Réglages non enregistrés : deux machines distantes ont le même identifiant.",
+    ),
+    (
         "Hooks are already being updated; try again in a moment.",
         "Les hooks sont déjà en cours de mise à jour ; réessayez dans un instant.",
     ),

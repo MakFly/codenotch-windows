@@ -54,6 +54,13 @@ impl Paths {
     pub fn analytics_cache(&self) -> PathBuf {
         self.root.join("analytics-cache.json")
     }
+    /// `analytics-remote-<id>.json`: what was read from a remote machine over SSH (owned by
+    /// `codenotch-analytics`). `None` when `id` is not filesystem-safe
+    /// ([`crate::config::is_safe_remote_id`]).
+    pub fn remote_cache(&self, id: &str) -> Option<PathBuf> {
+        crate::config::is_safe_remote_id(id)
+            .then(|| self.root.join(format!("analytics-remote-{id}.json")))
+    }
     /// `auth_token`: the hook server token (owned by `codenotch-activity`).
     pub fn hook_token(&self) -> PathBuf {
         self.root.join("auth_token")
@@ -85,6 +92,34 @@ impl Paths {
 impl Default for Paths {
     fn default() -> Self {
         Self::resolve()
+    }
+}
+
+/// `%APPDATA%` folder names of the Cursor desktop app's user data: Cursor's own, then the one of
+/// the renamed app (Grok Build, since 2026-11-30; inferred for Windows, unconfirmed).
+pub const CURSOR_DIR_NAMES: [&str; 2] = ["Cursor", "Grok Build"];
+
+/// `<user data>\User\globalStorage\state.vscdb` (VS Code's global state database).
+pub fn vscdb_in(user_data: &Path) -> PathBuf {
+    user_data
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb")
+}
+
+/// The Cursor / Grok Build user-data folder to read under `appdata`: Cursor's while its
+/// `state.vscdb` exists, else Grok Build's. When both exist, Cursor's, unless it has no usable
+/// session (`has_session(state.vscdb)`) and Grok Build's has one. Neither exists: Cursor's (the
+/// provider then reports "not installed"). Its `Local State` (the safeStorage key) is in the same
+/// folder.
+pub fn cursor_user_data(appdata: &Path, has_session: impl Fn(&Path) -> bool) -> PathBuf {
+    let [cursor, grok] = CURSOR_DIR_NAMES.map(|n| appdata.join(n));
+    let (c_db, g_db) = (vscdb_in(&cursor), vscdb_in(&grok));
+    match (c_db.is_file(), g_db.is_file()) {
+        (true, true) if !has_session(&c_db) && has_session(&g_db) => grok,
+        (true, _) => cursor,
+        (false, true) => grok,
+        (false, false) => cursor,
     }
 }
 
@@ -155,7 +190,52 @@ fn create_temp_beside(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_folder_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdata = dir.path();
+        let (cursor, grok) = (appdata.join("Cursor"), appdata.join("Grok Build"));
+        let make = |d: &Path| {
+            let db = vscdb_in(d);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(db, b"x").unwrap();
+        };
+        let all = |_: &Path| true;
+        let none = |_: &Path| false;
+        assert_eq!(cursor_user_data(appdata, all), cursor, "nothing: Cursor's");
+        make(&grok);
+        assert_eq!(cursor_user_data(appdata, all), grok, "only the renamed app");
+        make(&cursor);
+        assert_eq!(
+            cursor_user_data(appdata, all),
+            cursor,
+            "both: Cursor's first"
+        );
+        assert_eq!(
+            cursor_user_data(appdata, none),
+            cursor,
+            "no session anywhere: Cursor's"
+        );
+        let only_grok = |p: &Path| p.starts_with(&grok);
+        assert_eq!(
+            cursor_user_data(appdata, only_grok),
+            grok,
+            "Cursor's has no usable session"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn remote_cache_names_only_safe_ids() {
+        let p = Paths::at("D:\\data");
+        assert_eq!(
+            p.remote_cache("m-1a2b"),
+            Some(PathBuf::from("D:\\data").join("analytics-remote-m-1a2b.json"))
+        );
+        assert_eq!(p.remote_cache("../x"), None);
+        assert_eq!(p.remote_cache(""), None);
+    }
 
     #[test]
     fn at_builds_every_path_under_root() {

@@ -206,6 +206,7 @@ fn rig_with(config: Config, http: Arc<dyn HttpClient>) -> Rig {
             ..Tuning::default()
         },
         update: UpdateOptions::default(),
+        remote_transport: None,
     };
     let (sink, events) = EventSink::channel();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -431,6 +432,7 @@ fn once_never_touches_teams() {
         storage_error: None,
         tuning: Tuning::default(),
         update: UpdateOptions::default(),
+        remote_transport: None,
     };
     let out = crate::fetch_once(&config(true), &opts, T0);
     assert_eq!(out.len(), 1);

@@ -184,6 +184,10 @@ fn fast_tuning() -> Tuning {
         fetch_stall: Duration::from_secs(60),
         activity: false,
         teams_wake: Duration::from_millis(10),
+        remote_after_local: Duration::ZERO,
+        remote_every: Duration::from_secs(3600),
+        remote_more_pause: Duration::ZERO,
+        remote_backoff: [Duration::from_secs(3600); 3],
     }
 }
 
@@ -215,6 +219,7 @@ fn options(
         storage_error: None,
         tuning: fast_tuning(),
         update: UpdateOptions::default(),
+        remote_transport: None,
     }
 }
 
@@ -1847,6 +1852,7 @@ fn analytics_detail_reaches_the_snapshot_summary() {
     report.summary.detail = codenotch_core::SharedDetail::new(codenotch_core::AnalyticsDetail {
         today: "2026-11-12".into(),
         facts: vec![codenotch_core::UsageFact {
+            machine: String::new(),
             date: "2026-11-12".into(),
             ..Default::default()
         }],
@@ -1908,4 +1914,154 @@ fn fetch_account_fills_identity_and_plan_from_local_files() {
     assert_eq!((r.identity, r.plan), (None, None));
     let r = fetch_account(&Local(ReadingStatus::Error, None), &a, &ctx);
     assert_eq!(r.status, ReadingStatus::Error);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared usage pools (Grok Build seen from the CLI and the desktop app)
+// ---------------------------------------------------------------------------------------------
+
+const POOL_KEY: &str = "xs-0123456789abcdef";
+
+/// A provider whose fresh readings measure the unified pool `POOL_KEY` (`None` = an error).
+struct PoolProvider {
+    kind: ProviderKind,
+    script: Mutex<VecDeque<Option<f64>>>,
+}
+
+impl Provider for PoolProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind.clone()
+    }
+    fn discover(&self, _env: &Env) -> Vec<Account> {
+        Vec::new()
+    }
+    fn fetch(&self, account: &Account, ctx: &FetchContext) -> Reading {
+        match self.script.lock().unwrap().pop_front().flatten() {
+            Some(p) => {
+                let mut r = Reading::fresh(
+                    account,
+                    ctx.now,
+                    vec![
+                        LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly)
+                            .used(p)
+                            .resets_at(T0 + 86_400),
+                    ],
+                );
+                r.headline_window = Some("credits".into());
+                r.pool_key = Some(POOL_KEY.into());
+                r
+            }
+            None => Reading::error(account, ctx.now, "boom"),
+        }
+    }
+    fn min_interval(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+}
+
+#[test]
+fn a_shared_pool_shows_one_ring_and_alerts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let grok = Account::new(ProviderKind::Grok, "Grok");
+    let cursor = Account::new(ProviderKind::Cursor, "Cursor");
+    let mut o = options(dir.path(), Vec::new(), &clock);
+    let registry: Vec<Box<dyn Provider>> = vec![
+        Box::new(PoolProvider {
+            kind: ProviderKind::Grok,
+            script: Mutex::new(VecDeque::from([Some(60.0), Some(85.0), None])),
+        }),
+        Box::new(PoolProvider {
+            kind: ProviderKind::Cursor,
+            script: Mutex::new(VecDeque::from([Some(60.0), Some(86.0), Some(87.0)])),
+        }),
+    ];
+    o.providers = Some(Arc::new(registry));
+    let r = Running::start(config_with(vec![cursor.clone(), grok.clone()]), o);
+    let toast = Arc::new(codenotch_notify::RecordingToast::new());
+    r.handle().set_toast(Some(toast.clone()));
+    let s = r.snapshot(|s| x_fresh(s, &grok.id) && x_fresh(s, &cursor.id));
+    let shown: Vec<&str> = s
+        .notch_accounts()
+        .iter()
+        .map(|v| v.account.id.as_str())
+        .collect();
+    assert_eq!(shown, [grok.id.as_str()], "one ring, the Grok account");
+    assert_eq!(s.shared_pools().get(&cursor.id), Some(&grok.id));
+    assert_eq!(s.accounts.len(), 2, "both accounts stay configured");
+
+    // The shown account crosses the threshold: one alert.
+    clock.store(T0 + 30, Ordering::SeqCst);
+    r.send(Command::Refresh(Some(grok.id.clone())));
+    let alert = r.event(|e| match e {
+        Event::Alert(a) => Some(a.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        (alert.kind, alert.account_id.as_str()),
+        (AlertKind::Warn, grok.id.as_str())
+    );
+    assert!(alert.title.starts_with("Grok Build"), "{}", alert.title);
+    // The hidden account reads the same crossing: nothing more.
+    clock.store(T0 + 60, Ordering::SeqCst);
+    r.send(Command::Refresh(Some(cursor.id.clone())));
+    r.snapshot(|s| reading_of(s, &cursor.id).and_then(|x| x.headline_percent()) == Some(86.0));
+    r.quiet(150, |e| matches!(e, Event::Alert(_)));
+
+    // The Grok account fails: still one ring (no flicker), now the desktop app's.
+    clock.store(T0 + 90, Ordering::SeqCst);
+    r.send(Command::Refresh(Some(grok.id.clone())));
+    let s =
+        r.snapshot(|s| reading_of(s, &grok.id).is_some_and(|x| x.status == ReadingStatus::Error));
+    assert_eq!(
+        reading_of(&s, &grok.id).unwrap().pool_key.as_deref(),
+        Some(POOL_KEY)
+    );
+    let shown: Vec<&str> = s
+        .notch_accounts()
+        .iter()
+        .map(|v| v.account.id.as_str())
+        .collect();
+    assert_eq!(shown, [cursor.id.as_str()]);
+    // Still no second alert for the same pool.
+    clock.store(T0 + 120, Ordering::SeqCst);
+    r.send(Command::Refresh(Some(cursor.id.clone())));
+    r.snapshot(|s| reading_of(s, &cursor.id).and_then(|x| x.headline_percent()) == Some(87.0));
+    r.quiet(150, |e| matches!(e, Event::Alert(_)));
+    assert_eq!(toast.shown().len(), 1);
+    r.stop();
+}
+
+#[test]
+fn the_hidden_accounts_activity_counts_for_the_shown_ring() {
+    use codenotch_core::model::{AccountView, ActivityState, SessionInfo};
+    let view = |kind: ProviderKind, activity: ActivityState| {
+        let a = Account::new(kind.clone(), kind.display_name());
+        let mut r = Reading::fresh(
+            &a,
+            T0,
+            vec![LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly).used(5.0)],
+        );
+        r.pool_key = Some(POOL_KEY.into());
+        let mut v = AccountView::new(a);
+        v.reading = Some(r);
+        v.activity = activity;
+        if activity != ActivityState::Idle {
+            v.sessions.push(SessionInfo {
+                id: "s1".into(),
+                state: activity,
+                ..SessionInfo::default()
+            });
+        }
+        v
+    };
+    let mut views = vec![
+        view(ProviderKind::Grok, ActivityState::Idle),
+        view(ProviderKind::Cursor, ActivityState::Working),
+    ];
+    crate::engine::merge_shared_activity(&mut views, &[]);
+    assert_eq!(views[0].activity, ActivityState::Working);
+    assert_eq!(views[0].sessions.len(), 1);
+    crate::engine::merge_shared_activity(&mut views, &[]);
+    assert_eq!(views[0].sessions.len(), 1, "never doubled");
 }

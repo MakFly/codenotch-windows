@@ -266,6 +266,7 @@ pub static FR: &[(&str, &str)] = &[
     ("Estimated from public list prices", "Estimation au prix catalogue public"),
     ("Plans without a price of yours", "Abonnements sans prix saisi"),
     ("list price, {date}", "prix catalogue, {date}"),
+    ("Same usage as {name}, shown once", "Même usage que {name}, affiché une fois"),
     ("To leave a plan out", "Pour exclure un abonnement"),
     ("enter 0", "saisir 0"),
     ("Active days", "Jours actifs"),
@@ -604,6 +605,96 @@ pub static FR: &[(&str, &str)] = &[
         "Delete",
         "Supprimer",
     ),
+    // --- analytics: other machines (SSH) ---
+    ("All machines", "Toutes les machines"),
+    ("This PC", "Ce PC"),
+    ("this PC", "ce PC"),
+    (
+        "{amount} worth of API use on {machine} in the last 24 hours",
+        "{amount} d'usage API sur {machine} pendant les dernières 24 heures",
+    ),
+    (
+        "{amount} worth of API use on {machine} in the last {n} days",
+        "{amount} d'usage API sur {machine} pendant les {n} derniers jours",
+    ),
+    (
+        "Subscriptions are per account, not per machine: this comparison always covers every machine that shares these plans.",
+        "Les abonnements sont liés au compte, pas à la machine : cette comparaison couvre toujours toutes les machines qui partagent ces abonnements.",
+    ),
+    (
+        "{names} uses other subscriptions, so it is not in this comparison.",
+        "{names} utilise d'autres abonnements : elle n'est pas dans cette comparaison.",
+    ),
+    (
+        "{names} use other subscriptions, so they are not in this comparison.",
+        "{names} utilisent d'autres abonnements : elles ne sont pas dans cette comparaison.",
+    ),
+    ("Machines", "Machines"),
+    (
+        "Count the Claude Code and Codex usage of another machine you reach over SSH.",
+        "Comptez l'usage de Claude Code et Codex d'une autre machine accessible en SSH.",
+    ),
+    (
+        "Only token counts, model names, times, project folders and technical ids leave the machine, never prompts or code. Nothing is installed or written there. It needs an SSH key that works without typing anything.",
+        "Seuls les nombres de tokens, les noms de modèles, les heures, les dossiers de projet et des identifiants techniques quittent la machine, jamais les prompts ni le code. Rien n'y est installé ni écrit. Il faut une clé SSH qui fonctionne sans rien saisir.",
+    ),
+    ("SSH name or user@host", "Nom SSH ou utilisateur@hôte"),
+    ("Testing…", "Test en cours…"),
+    (
+        "Connected · Python {version} · {claude} Claude and {codex} Codex sessions",
+        "Connecté · Python {version} · {claude} sessions Claude et {codex} sessions Codex",
+    ),
+    (
+        "{text} · {n} compressed ones cannot be read there",
+        "{text} · {n} compressées illisibles sur place",
+    ),
+    ("Machine added", "Machine ajoutée"),
+    ("Machine removed", "Machine supprimée"),
+    ("Read now", "Lire maintenant"),
+    ("A read is already running", "Une lecture est déjà en cours"),
+    ("Turn the machine on first", "Activez d'abord la machine"),
+    ("Same subscriptions as this PC", "Mêmes abonnements que ce PC"),
+    ("Remove machine…", "Supprimer la machine…"),
+    (
+        "{name} leaves Analytics and the history read from it is deleted from this PC. Nothing changes on the machine itself.",
+        "{name} quitte les Statistiques et l'historique lu sur cette machine est supprimé de ce PC. Rien ne change sur la machine elle-même.",
+    ),
+    (
+        "Sessions the machine has already deleted cannot be read again if you add it back.",
+        "Les sessions que la machine a déjà supprimées ne pourront plus être relues si vous la rajoutez.",
+    ),
+    ("{n} session", "{n} session"),
+    ("{n} sessions", "{n} sessions"),
+    (
+        "Off: not read and left out of the figures. Its history stays on this PC.",
+        "Désactivée : pas lue et exclue des chiffres. Son historique reste sur ce PC.",
+    ),
+    ("First read in progress…", "Première lecture en cours…"),
+    ("{text} · {sessions} so far", "{text} · {sessions} pour l'instant"),
+    ("Reading…", "Lecture…"),
+    ("Read {when} · {sessions}", "Lue {when} · {sessions}"),
+    ("The last read failed.", "La dernière lecture a échoué."),
+    ("Figures from {when} kept.", "Chiffres d'{when} conservés."),
+    ("Waiting for the first read…", "En attente de la première lecture…"),
+    (
+        "1 compressed Codex session could not be read (it needs Python 3.14 or the zstd command on the machine).",
+        "1 session Codex compressée n'a pas pu être lue (il faut Python 3.14 ou la commande zstd sur la machine).",
+    ),
+    (
+        "{n} compressed Codex sessions could not be read (they need Python 3.14 or the zstd command on the machine).",
+        "{n} sessions Codex compressées n'ont pas pu être lues (il faut Python 3.14 ou la commande zstd sur la machine).",
+    ),
+    ("Too long: 255 characters at most", "Trop long : 255 caractères au maximum"),
+    (
+        "Only letters, digits and . _ @ : - (no spaces or quotes)",
+        "Lettres, chiffres et . _ @ : - uniquement (ni espaces ni guillemets)",
+    ),
+    (
+        "Use an alias from ~/.ssh/config or user@host",
+        "Utilisez un alias de ~/.ssh/config ou utilisateur@hôte",
+    ),
+    ("This machine is already in the list", "Cette machine est déjà dans la liste"),
+    ("This machine is no longer in the list", "Cette machine n'est plus dans la liste"),
 ];
 
 #[cfg(test)]
@@ -652,6 +743,7 @@ mod tests {
             include_str!("view.rs"),
             include_str!("pages.rs"),
             include_str!("pages_stats.rs"),
+            include_str!("pages_remote.rs"),
             include_str!("pages_teams.rs"),
             include_str!("stats.rs"),
             include_str!("lib.rs"),
@@ -738,9 +830,17 @@ mod tests {
                 Refusal::LastNotchAccount,
                 Refusal::UnknownAccount,
                 Refusal::EmptyName,
+                Refusal::UnknownMachine,
+                Refusal::DuplicateMachine,
+                Refusal::InvalidHost,
             ]
             .map(Refusal::message),
         );
+        // The add row's messages (SSH host checked as it is typed).
+        for bad in ["a".repeat(300), "dev box".to_string(), "-x".to_string()] {
+            let msg = crate::logic::check_host_input(&bad, &[]).message();
+            keys.push(msg.expect("a message"));
+        }
         keys.extend(
             [
                 FieldError::NotANumber,

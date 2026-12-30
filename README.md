@@ -109,8 +109,8 @@ credential files.
 |---|---|---|
 | Claude | `~\.claude\.credentials.json` and every `~\.claude-<n>` profile (Claude Code CLI) | Current session, weekly limit, weekly per model, spend limit, extra usage |
 | Codex | `~\.codex\auth.json` (Codex CLI) | Current session and weekly limit, Spark and Code review groups |
-| Grok | `~\.grok\auth.json` (Grok CLI) | Credits per product |
-| Cursor | The Cursor editor's local sign-in (read-only) | Plan usage, API usage, on-demand spend |
+| Grok | `~\.grok\auth.json` (Grok CLI, Grok Build CLI 2.x) | X Subscription: the weekly pool (Grok Build share in the detail) and paid additional usage. Legacy: SuperGrok credits per product, or the Cursor plan's monthly usage |
+| Cursor | The Cursor / Grok Build desktop app's local sign-in (read-only) | Plan usage, API usage, on-demand spend; the weekly pool for an X Subscription account |
 | GitHub Copilot | `GH_TOKEN` / `GITHUB_TOKEN`, GitHub CLI | Premium requests and other metered quotas |
 | OpenCode | OpenCode's data folder, or a Go API key | OpenCode Go 5-hour, weekly and monthly windows |
 | Command Code | `COMMAND_CODE_API_KEY` or `~\.commandcode\auth.json` | Monthly credits, 5-hour and weekly windows |
@@ -132,8 +132,8 @@ custom endpoint" form; for the other providers, set `secretEnv` in `config.gpui.
 |---|---|---|
 | Claude | `<profile>\.credentials.json`, then `<profile>\credentials.json`. Profiles: `~\.claude` and every `~\.claude-<id>` holding a credential, or the account's `profilePath`. | `GET https://api.anthropic.com/api/oauth/usage` |
 | Codex | `<profile>\auth.json` (`~\.codex`, or the account's `profilePath`). | `GET https://chatgpt.com/backend-api/wham/usage`. Fallbacks: a hidden `codex.exe app-server`, then the newest rollout file's last rate-limit snapshot. |
-| Grok | `~\.grok\auth.json`; only entries issued by `https://auth.x.ai` are ever sent. | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, opened read-only and re-read on every fetch. | `GET https://cursor.com/api/usage-summary` |
+| Grok | `~\.grok\auth.json` (or the account's `profilePath`): entries issued by `https://auth.x.ai`, and the Grok Build CLI 2.x session `cursor::session` (a Cursor JWT, sent only when it names no issuer or a `cursor.com` / `cursor.sh` one). | Legacy entry only: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`. With `cursor::session`: see [Grok Build](#grok-build-unified-accounts) below. |
+| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb` while it exists, else `%APPDATA%\Grok Build\User\globalStorage\state.vscdb` (both present: Cursor's unless it holds no session), or the account's `profilePath`; opened read-only and re-read on every fetch. The safeStorage key is read from the same folder's `Local State`. | `GET https://cursor.com/api/usage-summary`; when the token is a Cursor JWT, first the [Grok Build](#grok-build-unified-accounts) lookup. |
 | GitHub Copilot | First found: the account's token, `GH_TOKEN`, `GITHUB_TOKEN`, the active account's `oauth_token` in GitHub CLI's `hosts.yml`, then `gh auth token --hostname github.com` run hidden. | `GET https://api.github.com/copilot_internal/user` |
 | OpenCode | The account's token (used as a Go API key), else OpenCode's data folder (`$XDG_DATA_HOME\opencode`, then `~\.local\share\opencode`): `auth.json` and `opencode.db`, read-only. | `GET https://opencode.ai/zen/go/v1/usage` (Go API key) or `GET https://opencode.ai/inference/go/v1/usage` (OAuth) |
 | Command Code | The account's token, `COMMAND_CODE_API_KEY`, else `apiKey` in `~\.commandcode\auth.json`. | Four `GET`s under `https://api.commandcode.ai/alpha` |
@@ -142,6 +142,45 @@ custom endpoint" form; for the other providers, set `secretEnv` in `config.gpui.
 | Qoder | The signed-in `qodercli` session, through a Node sidecar that uses the official `@qoder-ai/qoder-agent-sdk`. Qoder Desktop's vault is never touched. | Made by the SDK, not by CodeNotch |
 | Custom | The account's token (optional). | `GET <endpoint>` |
 
+<a id="grok-build-unified-accounts"></a>**Grok Build (unified accounts).** Since 2026-11-30 the Cursor desktop app is called Grok
+Build, and the Grok Build CLI 2.x is its terminal companion. An account on the X Subscription (Free,
+Plus, Premium, Super, Ultra) has one weekly usage pool shared by the desktop app, the CLI, Grok Bot
+and the Grok apps; legacy plans (Cursor Pro / Pro+ / Ultra, SuperGrok) keep their own meters. For a
+Cursor session (the CLI's `cursor::session`, or the desktop app's token when it is a JWT) one shared
+reader asks, in this order:
+
+1. `POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo` (merged account, plan;
+   cached 1 h),
+2. `GET https://api2.cursor.sh/auth/grok-build-xai-token` (mints a short-lived xAI token, kept in
+   memory only until 5 minutes before it expires; refused — or a token just minted refused by
+   billing — : no new exchange for 5 min doubling up to 6 h; "sign in again in the browser": 1 h;
+   429: 15 min doubling up to 6 h),
+3. `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` with the minted token (the
+   weekly pool; one answer serves both accounts for 30 s).
+
+Steady state for a unified account: one billing request per refresh (plus `GetPlanInfo` hourly and
+one exchange every few hours), shared by the Grok and Cursor accounts. **Any Cursor account signed
+in with a JWT, legacy plans included, is checked this way on `api2.cursor.sh` and may get a
+short-lived, in-memory xAI token — at most about once an hour**: an account whose `GetPlanInfo`
+says "not merged" and that was never seen unified is taken as legacy for an hour, whatever the
+xAI side answers (refused, failed, rate limited, not unified). An account once seen unified stays
+so until an answer disproves it: a failure then keeps the last weekly reading (stale / rate
+limited) or says signed out, and the desktop app's monthly summary is never shown in its place. The Grok account then shows: the weekly pool when unified; else the
+legacy `auth.x.ai` SuperGrok meter when the file has one; else the Cursor plan's monthly usage
+(`POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage`, every refresh);
+a refused session falls back to the legacy entry, or "Run grok login". The Cursor account shows the
+weekly pool when unified, otherwise its usage summary as before. Without `cursor::session` the Grok
+account behaves exactly as before.
+
+When a Grok and a Cursor account read the same pool (same account subject), the notch, taskbar,
+tray tooltip, hover cards, alerts and Team sync show it **once**: the unified pool under the Grok
+account (labelled "Grok Build" while it keeps its default name), a legacy Cursor plan read by both
+under the Cursor account. An account you hid from the notch gives way to the one you left visible;
+otherwise, if that account is turned off, removed or failing, the other one is shown. Both rows
+stay on the Accounts page; the hidden one says "Same usage as …, shown once". A SuperGrok meter
+never merges. Alerts of a shared pool are kept per pool; alerts already sent for an account move to
+its pool the first time its reading carries one, so updating repeats none.
+
 **Read-only rule.** SQLite databases are opened read-only. Tokens never go into a reading, the log
 or the config file. Two providers may start their own vendor CLI when a token is about to expire,
 and that CLI may then renew its own file:
@@ -149,7 +188,8 @@ and that CLI may then renew its own file:
 - Claude: when the token expires within 4 minutes, `claude -p` is run hidden (the standalone CLI
   only, not the desktop app's copy), at most every 10 minutes with a growing back-off, killed after
   30 seconds.
-- Grok: `grok models` is run hidden.
+- Grok: `grok models` is run hidden, for legacy `auth.x.ai` entries only (never for the Grok
+  Build CLI 2.x session).
 
 Codex's `auth.json` is never refreshed. No child process is started at all when
 `CODENOTCH_NO_SPAWN=1`.
@@ -161,7 +201,8 @@ Codex's `auth.json` is never refreshed. No child process is started at all when
   `~\.claude-<n>` folder and signs it in the same way. The standalone Claude Code CLI must be
   installed.
 - Other providers: sign in with the provider's own tool (`grok login`, `gh auth login`,
-  `opencode auth login`, `qodercli login`, the Cursor editor, the Command Code app). The card shows
+  `opencode auth login`, `qodercli login`, the Cursor / Grok Build desktop app, the Command Code
+  app). The card shows
   what to run when a provider is signed out.
 
 **Qoder setup.** The sidecar is not installed by the app. Copy
@@ -393,19 +434,73 @@ working directories and timestamps are read, never message content. The index in
 worked out from them with the current prices on every refresh.
 
 The page leads with one sentence (the API-equivalent cost of the period against the plan price),
-then the period, provider and model filters, an overview of six figures (API-equivalent cost,
+then the period, provider and model filters (plus machine, see below), an overview of six figures (API-equivalent cost,
 monthly projection, tokens, sessions, cache hit rate, active days), the evolution chart, the
 activity heatmap, the share of each model, the activity hours and the **Plans**: for Claude Code
 and Codex, what the period's use would have cost at API prices against what the plan cost over the
 same days (×N, a meter that turns green once the plan pays off), next to each plan's monthly price
 (empty = the public list price, 0 = left out). Providers that keep no usage log on the PC (Cursor,
-Grok, Copilot…) are not compared. While a refresh runs, the previous figures stay on screen.
+Grok, Copilot…) are not compared. While a refresh runs, the previous figures stay on screen. Last
+comes **Machines**, the other machines read over SSH (see below). Large figures stay short:
+billions of tokens read "12.3B" ("12,3 Md" in French), amounts of 1,000 or more drop their cents,
+and chart axes switch to "$25k" from 10,000.
 
 Built-in prices (read on 2026-12-29) cover Anthropic Claude models and OpenAI's models up to the
 GPT-6 line, standard tier and short context: OpenAI's long-context premium (above 272K input
 tokens) and Claude fast mode are not modelled. A model without a price is never priced at 0: its
 tokens are counted as unpriced, the page names those models and the totals are shown as a lower
 bound. Add or override prices in [`pricing.json`](#pricingjson).
+
+#### Other machines (SSH)
+
+Analytics can also count the Claude Code and Codex usage of other machines you work on (a dev
+server, a second PC), read over SSH. Tokens and costs only: no live activity and no quotas come
+from them. Nothing is installed on the machine, nothing is written there and no port is opened:
+each read runs the system OpenSSH client (`%SystemRoot%\System32\OpenSSH\ssh.exe`, else `ssh` on
+`PATH`) as `ssh -T -o BatchMode=yes … -- <host> "nice -n 19 python3 -I -c '…'"` and sends a small
+Python script (standard library only, Python 3.8 or later on the machine, any login shell) on the
+connection's stdin. It lists `$CLAUDE_CONFIG_DIR` or `~/.claude` and every `~/.claude-*` profile,
+and `$CODEX_HOME` or `~/.codex` (`sessions`, `archived_sessions`, plain and `.jsonl.zst`), and
+sends back, for each usage line, a new object holding only the type, timestamp, request and message
+ids, model, working directory and token counts. **Prompts, answers, code and tool output never
+leave the machine.** Compressed rollouts need Python 3.14 (`compression.zstd`) or the `zstd`
+command there; otherwise they are skipped and counted as skipped.
+
+To add a machine:
+
+1. Make sure `ssh <host>` works in a terminal without typing anything (a key in ssh-agent or
+   without passphrase, and the host key accepted once).
+2. In Settings → Analytics → **Machines**, type the alias from `~/.ssh/config` or `user@host` in
+   "SSH name or user@host". The field is checked as you type (letters, digits and `. _ @ : -`, no
+   machine twice). **Test** is optional: it connects without saving anything and shows the Python
+   version and how many Claude Code and Codex sessions it found, or what went wrong.
+3. Press **Add** (or Enter). The machine is named after its host and its first read starts at
+   once.
+
+Each machine row shows where its reading stands ("First read in progress…", "Read 3m ago · 214
+sessions", or the error, with the figures already read kept), a switch to stop reading it (its
+figures are hidden, its history kept) and a "…" menu: **Read now**, **Same subscriptions as this
+PC** (`samePlans`), **Rename** and **Remove…**. Removing asks first: the history read from the
+machine is deleted from this PC, sessions the machine has already deleted cannot be read again,
+and nothing changes on the machine. Machines can also be listed by hand in `remoteMachines` (see
+the settings reference). CodeNotch never accepts a host key for you: an unknown key asks you to run
+`ssh <host>` once, and a changed key stops the reads until you have checked why.
+
+With at least one machine configured, a third filter next to provider and model picks **All
+machines**, **This PC** or one machine; it applies to every figure and chart of the page and
+narrows the provider and model choices. Subscriptions are per account, not per machine: with one
+machine picked, the heading gives that machine's API-equivalent cost without the paid comparison,
+and the Plans section keeps covering every machine that shares the plans (a caption names the
+machines set to other subscriptions).
+
+The first read catches up with the history in rounds of at most 45 seconds at the lowest CPU
+priority on the machine; after that, reads are incremental, shortly after start, every 15 minutes
+and on "Refresh". Every figure carries the machine it comes from, so the page can filter on it.
+Totals count every enabled machine; the plan comparison and the forecasts' usual hours count a
+machine only when it is set to the same plans (`samePlans`, on by default: its use draws on the same
+subscriptions). Sessions the machine deletes stay counted on this PC until they leave the period;
+an unreachable machine changes nothing in the figures. Remote usage is never sent to
+[Team sync](#team-sync).
 
 ### Taskbar mode
 
@@ -556,6 +651,8 @@ The data folder is `%APPDATA%\dev.kev.smashtoken` (the folder earlier versions a
 | `state.json` | app | Last reading per account, rate-limit back-off deadlines, alert bookkeeping. |
 | `history.jsonl` | app | One line per quota window per fresh reading: `{"a":"<account id>","l":"<window label>","t":<unix secs>,"u":<percent used>,"r":<reset time or null>}`. Pruned to `historyHours`, except samples of a window whose period has not ended yet (kept up to 32 days, thinned to one per 10 minutes) so weekly and monthly forecasts see their whole period. |
 | `analytics-cache.json` | app | Incremental index of the transcripts: per file, bytes read, model, working directory, hourly token counts. No message content. |
+| `analytics-remote-<id>.json` | app | Only for a [remote machine](#other-machines-ssh): the same index for that machine's transcripts (keyed by profile and relative path, or Codex session name), last successful read. Kept when the machine is disabled; deleted when you remove the machine. |
+| `analytics-remote-<id>.unreadable-<unix time>.json` | app | A remote index that could not be read, moved aside (it may hold history the machine no longer has) before a new one is started. |
 | `auth_token` | app | The hook server token (64 hex characters). |
 | `logs\codenotch.log` | app | The log, rotated at 1 MiB to `codenotch.1.log` … `codenotch.3.log`. |
 | `updates\` | app | Downloaded update packages, removed after a successful update. |
@@ -657,6 +754,7 @@ All settings live under `settings` in `config.gpui.json`. Keys are camelCase.
 | `teamsSyncEnabled` | [Team sync](#team-sync). While `false`, nothing is sent, no Teams file is created and no Teams thread runs. Not written while `false`. | `false` |
 | `teamsEndpoint` | Teams server origin, `https://host[:port]` (`http://` only to `localhost`, `127.0.0.1` or `[::1]`); no path, query or user info. Empty: the official server — none is built in yet, so pairing needs this key. Not written while empty. | `""` |
 | `teamsExcludedAccounts` | Account ids never shared with the team. Not written while empty. | `[]` |
+| `remoteMachines` | [Other machines](#other-machines-ssh) whose Claude Code / Codex usage Analytics also counts, read over SSH. Each entry: `id` (stable, `[a-z0-9-]`, names the cache file), `name`, `sshHost` (an alias from `~/.ssh/config`, `host` or `user@host`; letters, digits and `. _ @ : -` only, never starting with `-`), `enabled` (default `true`; `false` keeps the cache file and hides its figures), `samePlans` (default `true`: counts in the plan comparison and the forecasts). Managed in Settings → Analytics → Machines. Not written while empty. | `[]` |
 
 Default provider order: `claude`, `codex`, `glm`, `opencode`, `commandcode`, `cursor`, `grok`,
 `copilot`, `antigravity`, `qoder`, `custom`.
@@ -712,7 +810,7 @@ Add or override model prices in `<data folder>\pricing.json`:
 | Variable | Effect |
 |---|---|
 | `CODENOTCH_DATA_DIR` | Use this folder instead of `%APPDATA%\dev.kev.smashtoken`. Also gives the instance lock its own name, so a test copy can run beside the installed one. Read by `codenotch-hook.exe` too. |
-| `CODENOTCH_NO_SPAWN` | `1` = start no child process: no Claude/Grok renewal, no sign-in window, no `codex.exe app-server`, no `gh`, no Antigravity CLI, no Qoder sidecar, no PowerShell or `netstat` probes. |
+| `CODENOTCH_NO_SPAWN` | `1` = start no child process: no Claude/Grok renewal, no sign-in window, no `codex.exe app-server`, no `gh`, no Antigravity CLI, no Qoder sidecar, no PowerShell or `netstat` probes, no `ssh` for remote machines. |
 | `CODENOTCH_NOTCH_NO_REGION` | Any value other than `0`: the notch window is not clipped to its visible shapes. For diagnosing the notch window. |
 | `CODENOTCH_TELEGRAM_TOKEN` | Telegram bot token. Wins over Credential Manager. |
 | `CODENOTCH_DISCORD_WEBHOOK` | Discord webhook URL. Wins over Credential Manager. |
@@ -746,14 +844,19 @@ content), and the app's own history, state and analytics index.
 **Sent over the network:**
 
 - to each provider's own usage endpoint, with that provider's credential only: `api.anthropic.com`,
-  `chatgpt.com`, `cli-chat-proxy.grok.com`, `cursor.com`, `api.github.com`, `opencode.ai`,
+  `chatgpt.com`, `cli-chat-proxy.grok.com`, `cursor.com`, `api2.cursor.sh` (Grok Build: plan
+  info, the xAI token exchange and the Cursor plan's usage), `api.github.com`, `opencode.ai`,
   `api.commandcode.ai`, `api.z.ai` or `open.bigmodel.cn`, and your custom endpoint. Antigravity is
   read through its CLI or a loopback address; the Qoder SDK makes its own requests;
 - alerts to `api.telegram.org` and your Discord webhook, only when you turn them on;
 - the update manifest (`raw.githubusercontent.com` by default) and, when you update, the package
   from the address it gives (GitHub release assets by default);
 - quota figures and hourly token counts to your team's CodeNotch Teams server, only when you turn
-  on [Team sync](#team-sync) and pair this PC.
+  on [Team sync](#team-sync) and pair this PC;
+- an SSH connection to each [remote machine](#other-machines-ssh) you add, through your own
+  OpenSSH client and keys: it carries a read-only script to the machine and brings back usage
+  numbers, model ids, working directories, timestamps and transcript names. Prompts, answers, code
+  and tool output stay on the machine. The host key is never accepted on your behalf.
 
 There is no telemetry, analytics beacon or crash reporting.
 
@@ -822,8 +925,15 @@ this member sent; sync goes on from then.
   manifest. The binaries are not code-signed.
 - **Links** opened from the app must be `http` or `https`. "Open data folder" shows a folder and
   never runs a file.
-- Grok sessions are sent only when issued by `https://auth.x.ai`. The Antigravity loopback client
-  accepts a self-signed certificate for `127.0.0.1` only.
+- Grok sessions are sent only when issued by `https://auth.x.ai`. Grok Build keeps a strict token
+  boundary, checked in one place: a Cursor JWT (no issuer, or a `cursor.com` / `cursor.sh` one)
+  goes only to `https://api2.cursor.sh` (and the desktop app's cookie only to
+  `https://cursor.com`); an xAI token (minted from it, or issued by `https://auth.x.ai`) only to
+  `https://cli-chat-proxy.grok.com`. No redirect is followed. The minted token stays in memory,
+  is never written or logged; of a JWT only `sub`, `exp` and `iss` are decoded. Pool keys saved in
+  `state.json` are a hash of the account subject, never an e-mail or a token, and are never sent
+  to Teams. The Antigravity loopback client accepts a self-signed certificate for `127.0.0.1`
+  only.
 
 </details>
 
@@ -952,11 +1062,11 @@ folder, `CARGO=` the cargo executable.
 | [`crates/providers`](crates/providers) | `codenotch-providers` | Claude, Codex, Grok and the custom JSON endpoint. |
 | [`crates/providers-extra`](crates/providers-extra) | `codenotch-providers-extra` | Cursor, Copilot, OpenCode, Command Code, GLM, Antigravity, Qoder. |
 | [`crates/notify`](crates/notify) | `codenotch-notify` | Threshold, forecast and reset alerts; Windows toasts, Telegram, Discord. |
-| [`crates/analytics`](crates/analytics) | `codenotch-analytics` | Token and cost analytics from local Claude and Codex transcripts. |
+| [`crates/analytics`](crates/analytics) | `codenotch-analytics` | Token and cost analytics from local Claude and Codex transcripts, and from other machines' over SSH (`remote`, with the read-only script `codenotch_remote.py` and the `remote_check` example). |
 | [`crates/activity`](crates/activity) | `codenotch-activity` | Hook server, transcript watcher, hooks installer, busy state. |
 | [`crates/hook`](crates/hook) | `codenotch-hook` | `codenotch-hook.exe`, the helper Claude Code calls. |
 | [`crates/platform`](crates/platform) | `codenotch-platform` | Win32 services: full-screen detection, autostart, hotkey, tray, single instance, Credential Manager, taskbar measurement. |
-| [`crates/ui-kit`](crates/ui-kit) | `codenotch-ui-kit` | GPUI shared kit: UI model, theme, bundled Inter font and Lucide icons, ring painter, controls, toasts, overlay windows. |
+| [`crates/ui-kit`](crates/ui-kit) | `codenotch-ui-kit` | GPUI shared kit: UI model, theme, bundled Inter font and Lucide / Tabler icons, ring painter, controls, toasts, overlay windows. |
 | [`crates/ui-notch`](crates/ui-notch) | `codenotch-ui-notch` | Notch pill, hover card, reset card, taskbar strip, provider marks. |
 | [`crates/ui-settings`](crates/ui-settings) | `codenotch-ui-settings` | Settings window (including the Teams page), onboarding, analytics view. |
 | [`crates/teams-schema`](crates/teams-schema) | `codenotch-teams-schema` | Team sync event contract: closed value sets, validation, JSON schema. |
@@ -1025,7 +1135,9 @@ What has been checked:
   with simulated responses only.
 
 Not verified yet: live readings for Claude, Cursor, Copilot, OpenCode, Command Code, z.ai,
-Antigravity and Qoder; real Telegram, Discord and Windows notifications; the Claude Code hooks
+Antigravity and Qoder; Grok Build unified accounts (the X Subscription weekly pool, the token
+exchange, `GetPlanInfo` / `GetCurrentPeriodUsage` and the `%APPDATA%\Grok Build` folder are
+covered by simulated answers only; their shapes are undocumented); real Telegram, Discord and Windows notifications; the Claude Code hooks
 against a real session; taskbar mode on screen. Reports are welcome in
 [Issues](https://github.com/MakFly/codenotch-windows/issues).
 
@@ -1044,7 +1156,8 @@ skipped, never decrypted); Antigravity's token in Windows Credential Manager.
 - Look after [T3 Code](https://github.com/pingdotgg/t3code) (MIT, © T3 Tools Inc.): its dark and
   light appearance is reproduced; no code was copied.
 - Typeface: [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1), embedded. Icons:
-  [Lucide](https://lucide.dev) (ISC License), embedded unmodified.
+  [Lucide](https://lucide.dev) (ISC License), embedded unmodified, and one
+  [Tabler](https://tabler.io/icons) icon (MIT License), its dots filled instead of stroked.
 - UI framework: [GPUI](https://github.com/zed-industries/zed) 0.2.2 (Apache License 2.0), vendored
   in `vendor/gpui` with the changes listed in its `CODENOTCH.md`.
 - Every licence text is in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), which ships with

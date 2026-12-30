@@ -1,7 +1,9 @@
-//! Cursor.
+//! Cursor / Grok Build (the desktop app, renamed Grok Build on 2026-11-30).
 //!
-//! The editor's own sign-in, borrowed read-only from VS Code's global state database
-//! `%APPDATA%\Cursor\User\globalStorage\state.vscdb` (`ItemTable(key, value)`):
+//! The desktop app's own sign-in, borrowed read-only from VS Code's global state database
+//! `%APPDATA%\Cursor\User\globalStorage\state.vscdb` while it exists, else the renamed app's
+//! `%APPDATA%\Grok Build\…` (see `codenotch_core::paths::cursor_user_data`; an explicit
+//! profile path wins) (`ItemTable(key, value)`):
 //! `cursorAuth/accessToken` + `cursorAuth/stripeMembershipAuthId` form the session cookie
 //! `WorkosCursorSessionToken=<authId>::<token>`; `cursorAuth/stripeMembershipType` is the plan and
 //! `cursorAuth/cachedEmail` the identity shown on the card. Re-read on every fetch (the editor
@@ -11,6 +13,11 @@
 //! `GET https://cursor.com/api/usage-summary` answers:
 //! `{billingCycleStart, billingCycleEnd, membershipType, isUnlimited,
 //!   individualUsage:{plan:{totalPercentUsed, apiPercentUsed}, onDemand:{enabled, used, limit}}}`.
+//!
+//! When the token is a Cursor JWT, the shared Grok Build reader (`codenotch_providers::
+//! grok_build`) first asks whether the account is unified (one exchange and its cache serve the
+//! Grok provider too). Unified → the weekly X Subscription pool, as the Grok account reads it.
+//! Not unified, or the lookup failed → exactly the usage-summary path above.
 
 use crate::i18n::tf;
 use crate::util;
@@ -18,17 +25,19 @@ use codenotch_core::i18n::Lang;
 use codenotch_core::model::{LimitWindow, Reading, ReadingStatus, WindowKind};
 use codenotch_core::provider::{Env, FetchContext, LocalIdentity};
 use codenotch_core::{Account, HttpRequest};
+use codenotch_providers::grok_build::{self, Bridge, Credential, CursorJwt, Lookup};
 use codenotch_providers::safe_storage::SafeStorage;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub(crate) const ENDPOINT: &str = "https://cursor.com/api/usage-summary";
-pub(crate) const NOTE_SIGN_IN: &str = "Sign in to Cursor (the editor) to see usage.";
+pub(crate) const NOTE_SIGN_IN: &str =
+    "Sign in to Cursor / Grok Build (the desktop app) to see usage.";
 pub(crate) const NOTE_REJECTED: &str = "Cursor session was rejected — sign in again in the editor";
 pub(crate) const NOTE_RATE_LIMITED: &str = "Cursor is rate limiting; the last reading stands";
 pub(crate) const NOTE_BAD_JSON: &str = "Cursor answered with unreadable JSON";
 pub(crate) const NOTE_UNDECRYPTABLE: &str =
-    "Cursor's saved session could not be decrypted — reopen Cursor, or sign in again";
+    "The saved Cursor / Grok Build session could not be decrypted — reopen the app, or sign in again";
 /// Marker of a token Cursor encrypted at rest; the rest is a base64 Electron safeStorage value.
 const ENCRYPTED_MARKER: &str = "cursor-safe-storage:";
 const ENCRYPTED_V1: &str = "cursor-safe-storage:v1:";
@@ -36,6 +45,18 @@ pub(crate) const LABEL_ON_DEMAND: &str = "On demand";
 // Templates translated at fetch time.
 pub(crate) const TPL_UNLIMITED: &str = "Unlimited on the {plan} plan — nothing to meter";
 pub(crate) const TPL_NOTHING: &str = "The {plan} plan has nothing for Cursor to meter yet";
+
+/// A state database holding a stored session (`cursorAuth/accessToken`).
+fn has_session(db: &Path) -> bool {
+    util::open_sqlite_ro(db, "SELECT 1 FROM ItemTable LIMIT 1")
+        .is_some_and(|c| item(&c, "cursorAuth/accessToken").is_some())
+}
+
+/// The default user-data folder: Cursor's, else Grok Build's (see
+/// `codenotch_core::paths::cursor_user_data`).
+fn default_user_data(env: &Env) -> PathBuf {
+    codenotch_core::paths::cursor_user_data(&env.appdata, has_session)
+}
 
 /// The state database: the account's `profile_path` (the file itself, a folder holding it, or a
 /// Cursor user-data folder), else the default location.
@@ -54,16 +75,14 @@ pub(crate) fn db_path(env: &Env, account: Option<&Account>) -> PathBuf {
         }
         return p.join("User").join("globalStorage").join("state.vscdb");
     }
-    env.appdata
-        .join("Cursor")
-        .join("User")
-        .join("globalStorage")
-        .join("state.vscdb")
+    codenotch_core::paths::vscdb_in(&default_user_data(env))
 }
 
 struct Creds {
     /// Cookie forms to try, in order (see [`cookie_forms`]).
     cookies: Vec<String>,
+    /// The token when it is a Cursor JWT (for the Grok Build lookup).
+    jwt: Option<CursorJwt>,
     plan: Option<String>,
     email: Option<String>,
 }
@@ -95,14 +114,14 @@ fn item(conn: &rusqlite::Connection, key: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-/// Cursor's `Local State` (holds the safeStorage key): the user-data folder three levels above
-/// `User\globalStorage\state.vscdb`, else `%APPDATA%\Cursor`.
+/// The `Local State` of the same profile (holds the safeStorage key): the user-data folder three
+/// levels above `User\globalStorage\state.vscdb`, else the default user-data folder's.
 fn local_state_path(env: &Env, db: &Path) -> PathBuf {
     db.ancestors()
         .nth(3)
         .map(|d| d.join("Local State"))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| env.appdata.join("Cursor").join("Local State"))
+        .unwrap_or_else(|| default_user_data(env).join("Local State"))
 }
 
 /// The usable token: a plain stored value as is, a `cursor-safe-storage:v1:` value decrypted.
@@ -143,6 +162,7 @@ fn read_creds(env: &Env, path: &Path) -> Result<Creds, CredsError> {
         CredsError::Undecryptable
     })?;
     Ok(Creds {
+        jwt: CursorJwt::parse(&token, true),
         cookies: cookie_forms(&auth_id, &token),
         plan: item(&conn, "cursorAuth/stripeMembershipType"),
         email: item(&conn, "cursorAuth/cachedEmail"),
@@ -221,6 +241,7 @@ pub(crate) fn parse_summary(v: &Value, lang: Lang) -> Result<Vec<LimitWindow>, S
     Err(tf(lang, template, &[("plan", membership)]))
 }
 
+/// Cursor's or the renamed app's state database exists.
 pub(crate) fn discover(env: &Env) -> bool {
     db_path(env, None).is_file()
 }
@@ -244,13 +265,111 @@ pub(crate) fn fetch(account: &Account, ctx: &FetchContext) -> Reading {
             );
         }
     };
+    let mut key = None;
+    if let Some(jwt) = &creds.jwt {
+        let bridge = grok_build::bridge();
+        let lookup = bridge.read(&*ctx.http, jwt, ctx.now);
+        let previous = ctx.previous.as_ref().filter(|p| p.account_id == account.id);
+        let previous_key = previous.and_then(|p| p.pool_key.as_deref());
+        let unified_key = jwt.unified_key();
+        // Known to be unified: its last reading was this subject's weekly pool, or the shared
+        // reader decided so. Then the monthly usage summary is never read in its place.
+        let known_unified = bridge.known_unified(jwt)
+            || (previous_key.is_some() && previous_key == unified_key.as_deref());
+        match lookup {
+            Lookup::Unified(pool) => {
+                let mut r = grok_build::pool_reading(account, ctx.now, pool, ctx.settings.lang());
+                r.identity.clone_from(&creds.email);
+                return r;
+            }
+            // A legacy Cursor plan: the same pool as the Grok CLI's reading of it (case c).
+            Lookup::NotUnified { .. } => key = jwt.plan_key(),
+            other if known_unified => {
+                let mut r = unified_failure(account, ctx, other, previous, unified_key.as_deref());
+                r.identity.clone_from(&creds.email);
+                return r;
+            }
+            // Lookup failed, not known to be unified: the usage summary, keeping this subject's
+            // previous legacy-plan key (no flicker). Never a weekly-pool key on monthly windows.
+            _ => {
+                key = Bridge::own_key(jwt, previous_key)
+                    .filter(|k| !codenotch_core::pool::is_unified(k));
+            }
+        }
+    }
+    let mut reading = usage_summary(account, ctx, creds);
+    if reading
+        .pool_key
+        .as_deref()
+        .is_none_or(codenotch_core::pool::is_unified)
+    {
+        reading.pool_key = key;
+    }
+    reading
+}
+
+/// A failed lookup for an account known to be unified: the previous weekly-pool reading carried
+/// over with the matching status (no usage summary in its place), key kept.
+fn unified_failure(
+    account: &Account,
+    ctx: &FetchContext,
+    lookup: Lookup,
+    previous: Option<&Reading>,
+    unified_key: Option<&str>,
+) -> Reading {
+    // Only a reading of this weekly pool is carried (never monthly windows).
+    let carried = previous.filter(|p| {
+        p.pool_key.as_deref() == unified_key && !p.windows.is_empty() && p.shows_figures()
+    });
+    let carry = |status: ReadingStatus, note: &str, error: Option<String>| {
+        let mut r = match carried {
+            Some(p) => {
+                let mut r = p.clone();
+                r.account_id = account.id.clone();
+                r
+            }
+            None => Reading::new(account, ctx.now),
+        };
+        r.status = status;
+        r.note = Some(note.to_string());
+        r.error = error;
+        r
+    };
+    let mut r = match lookup {
+        Lookup::Rejected => {
+            Reading::with_status(account, ctx.now, ReadingStatus::SignedOut, NOTE_REJECTED)
+        }
+        Lookup::SignInAgain => {
+            Reading::with_status(account, ctx.now, ReadingStatus::SignedOut, NOTE_SIGN_IN)
+        }
+        Lookup::RateLimited { until } => carry(
+            ReadingStatus::RateLimited { until: Some(until) },
+            NOTE_RATE_LIMITED,
+            Some("HTTP 429".into()),
+        ),
+        Lookup::Failed(m) => {
+            let m = util::short(&m);
+            let status = if carried.is_some() {
+                ReadingStatus::Stale
+            } else {
+                ReadingStatus::Error
+            };
+            carry(status, &m, Some(m.clone()))
+        }
+        Lookup::Unified(_) | Lookup::NotUnified { .. } => unreachable!("handled by fetch"),
+    };
+    r.pool_key = unified_key.map(str::to_string);
+    r
+}
+
+/// `GET https://cursor.com/api/usage-summary` with the session cookie (both forms).
+fn usage_summary(account: &Account, ctx: &FetchContext, creds: Creds) -> Reading {
     let mut resp = None;
     for cookie in &creds.cookies {
         let req = HttpRequest::get(ENDPOINT)
-            .header("Cookie", cookie.as_str())
             .header("Accept", "application/json")
             .timeout(util::HTTP_TIMEOUT);
-        match ctx.http.send(&req) {
+        match grok_build::send(&*ctx.http, Credential::CursorCookie(cookie), req) {
             // A rejected cookie form: try the next one.
             Ok(r) if matches!(r.status, 401 | 403) => resp = Some(r),
             Ok(r) => {
@@ -564,5 +683,426 @@ mod tests {
         let stale = fetch(&account, &ctx);
         assert_eq!(stale.status, ReadingStatus::Stale);
         assert_eq!(stale.fetched_at, 1_000);
+    }
+}
+
+#[cfg(test)]
+mod grok_build_tests {
+    //! The renamed app's folder and the unified pool read through the desktop app's session.
+    use super::*;
+    use codenotch_core::http::{HttpClient, HttpError, HttpResponse};
+    use codenotch_core::model::ProviderKind;
+    use codenotch_core::provider::Provider;
+    use codenotch_providers::grok_build::{PLAN_INFO_URL, XAI_TOKEN_URL};
+    use codenotch_providers::GROK_BILLING_URL;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const NOW: i64 = 1_798_000_000;
+
+    fn b64url(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            for i in 0..=chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    /// A made-up Cursor JWT for `sub`.
+    fn cursor_jwt(sub: &str) -> String {
+        let payload =
+            json!({"sub": format!("auth0|{sub}"), "iss": "https://authentication.cursor.sh"});
+        format!(
+            "{}.{}.c2ln",
+            b64url(br#"{"alg":"HS256"}"#),
+            b64url(payload.to_string().as_bytes())
+        )
+    }
+
+    /// Answers by URL prefix (first match), records requests.
+    struct Http {
+        routes: Vec<(&'static str, u16, &'static str)>,
+        log: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl Http {
+        fn new(routes: Vec<(&'static str, u16, &'static str)>) -> Arc<Self> {
+            Arc::new(Self {
+                routes,
+                log: Mutex::new(Vec::new()),
+            })
+        }
+        fn count(&self, prefix: &str) -> usize {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.starts_with(prefix))
+                .count()
+        }
+    }
+
+    impl HttpClient for Http {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.log.lock().unwrap().push(request.clone());
+            self.routes
+                .iter()
+                .find(|(p, _, _)| request.url.starts_with(p))
+                .map(|(_, s, b)| HttpResponse::new(*s, b.as_bytes().to_vec()))
+                .ok_or_else(|| HttpError::Connect("no route".into()))
+        }
+    }
+
+    const PLAN_MERGED: &str = r#"{"isMerged":true,"planInfo":{"planName":"super"}}"#;
+    const PLAN_LEGACY: &str = r#"{"planInfo":{"planName":"pro"}}"#;
+    const TOKEN: &str =
+        r#"{"outcome":"token","accessToken":"xai-minted-s3cret","expiresInSeconds":21600}"#;
+    const BROWSER: &str = r#"{"outcome":"use_browser_sign_in"}"#;
+    const POOL: &str = r#"{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-28T00:00:00Z"},
+        "creditUsagePercent":44,"isUnifiedBillingUser":true}}"#;
+    const SUMMARY: &str =
+        r#"{"membershipType":"pro","individualUsage":{"plan":{"totalPercentUsed":12}}}"#;
+
+    fn unified_routes() -> Vec<(&'static str, u16, &'static str)> {
+        vec![
+            (PLAN_INFO_URL, 200, PLAN_MERGED),
+            (XAI_TOKEN_URL, 200, TOKEN),
+            (GROK_BILLING_URL, 200, POOL),
+            (ENDPOINT, 200, SUMMARY),
+        ]
+    }
+
+    fn make_db_in(dir: &Path, rows: &[(&str, &str)]) {
+        let p = codenotch_core::paths::vscdb_in(dir);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)").unwrap();
+        for (k, v) in rows {
+            c.execute("INSERT INTO ItemTable VALUES (?1, ?2)", [k, v])
+                .unwrap();
+        }
+    }
+
+    fn session(token: &str) -> Vec<(&'static str, String)> {
+        vec![
+            ("cursorAuth/accessToken", token.to_string()),
+            (
+                "cursorAuth/stripeMembershipAuthId",
+                "auth0|user".to_string(),
+            ),
+            ("cursorAuth/cachedEmail", "me@example.test".to_string()),
+        ]
+    }
+
+    fn rows<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+        v.iter().map(|(k, s)| (*k, s.as_str())).collect()
+    }
+
+    fn account() -> Account {
+        let mut a = Account::new(ProviderKind::Cursor, "Cursor");
+        a.id = "cursor-1".into();
+        a
+    }
+
+    #[test]
+    fn folder_choice_follows_the_renamed_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let cursor = env.appdata.join("Cursor");
+        let grok = env.appdata.join("Grok Build");
+        assert!(!discover(&env));
+        make_db_in(&grok, &rows(&session("tok-g")));
+        assert!(discover(&env), "the renamed app's folder is found");
+        assert_eq!(db_path(&env, None), codenotch_core::paths::vscdb_in(&grok));
+        // Both: Cursor's while it holds a session; Grok Build's when it does not.
+        make_db_in(&cursor, &[("cursorAuth/cachedEmail", "old@example.test")]);
+        assert_eq!(db_path(&env, None), codenotch_core::paths::vscdb_in(&grok));
+        make_db_in(&cursor, &rows(&session("tok-c")));
+        assert_eq!(
+            db_path(&env, None),
+            codenotch_core::paths::vscdb_in(&cursor)
+        );
+        let http = Http::new(vec![(ENDPOINT, 200, SUMMARY)]);
+        let r = fetch(
+            &account(),
+            &FetchContext::new(NOW, http.clone(), env.clone()),
+        );
+        assert_eq!(r.status, ReadingStatus::Fresh);
+        assert_eq!(
+            http.log.lock().unwrap()[0].header_value("cookie"),
+            Some("WorkosCursorSessionToken=auth0|user::tok-c")
+        );
+        // An explicit profile path still wins.
+        let mut a = account();
+        a.profile_path = grok.to_string_lossy().into_owned();
+        assert_eq!(
+            db_path(&env, Some(&a)),
+            codenotch_core::paths::vscdb_in(&grok)
+        );
+        let http = Http::new(vec![(ENDPOINT, 200, SUMMARY)]);
+        fetch(&a, &FetchContext::new(NOW, http.clone(), env));
+        assert_eq!(
+            http.log.lock().unwrap()[0].header_value("cookie"),
+            Some("WorkosCursorSessionToken=auth0|user::tok-g")
+        );
+    }
+
+    #[test]
+    fn encrypted_token_in_the_new_folder() {
+        use codenotch_providers::safe_storage::base64_encode;
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let grok = env.appdata.join("Grok Build");
+        let key = SafeStorage::from_key([5u8; 32]);
+        std::fs::create_dir_all(&grok).unwrap();
+        std::fs::write(grok.join("Local State"), key.local_state_for_test()).unwrap();
+        let blob = key.encrypt_for_test(b"jwt-in-grok-build", [7u8; 12]);
+        let stored = format!("cursor-safe-storage:v1:{}", base64_encode(&blob));
+        make_db_in(
+            &grok,
+            &[
+                ("cursorAuth/accessToken", stored.as_str()),
+                ("cursorAuth/stripeMembershipAuthId", "auth0|user_02"),
+            ],
+        );
+        let http = Http::new(vec![(ENDPOINT, 200, SUMMARY)]);
+        let r = fetch(&account(), &FetchContext::new(NOW, http.clone(), env));
+        assert_eq!(r.status, ReadingStatus::Fresh);
+        assert_eq!(
+            http.log.lock().unwrap()[0].header_value("cookie"),
+            Some("WorkosCursorSessionToken=auth0|user_02::jwt-in-grok-build")
+        );
+    }
+
+    #[test]
+    fn unified_account_reads_the_weekly_pool_with_the_grok_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let token = cursor_jwt("user_cursor_unified");
+        make_db_in(&env.appdata.join("Grok Build"), &rows(&session(&token)));
+        let http = Http::new(unified_routes());
+        let r = fetch(&account(), &FetchContext::new(NOW, http.clone(), env));
+        assert_eq!(r.status, ReadingStatus::Fresh);
+        assert_eq!(r.headline().map(|w| w.id.as_str()), Some("credits"));
+        assert_eq!(r.headline_percent(), Some(44.0));
+        assert_eq!(r.plan.as_deref(), Some("Super"));
+        assert_eq!(r.identity.as_deref(), Some("me@example.test"));
+        let grok_key = CursorJwt::parse(&token, true).unwrap().unified_key();
+        assert_eq!(r.pool_key, grok_key);
+        assert_eq!(http.count(ENDPOINT), 0, "no usage summary");
+        assert!(!format!("{r:?}").contains("s3cret") && !format!("{r:?}").contains(&token));
+    }
+
+    #[test]
+    fn not_unified_or_failed_lookup_uses_the_usage_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let token = cursor_jwt("user_cursor_legacy");
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session(&token)));
+        let jwt = CursorJwt::parse(&token, true).unwrap();
+        let http = Http::new(vec![
+            (PLAN_INFO_URL, 200, PLAN_LEGACY),
+            (XAI_TOKEN_URL, 200, BROWSER),
+            (ENDPOINT, 200, SUMMARY),
+        ]);
+        let r = fetch(
+            &account(),
+            &FetchContext::new(NOW, http.clone(), env.clone()),
+        );
+        assert_eq!(
+            (r.status.clone(), r.headline_percent()),
+            (ReadingStatus::Fresh, Some(12.0))
+        );
+        assert_eq!(r.plan.as_deref(), Some("Pro"));
+        assert_eq!(
+            r.pool_key,
+            jwt.plan_key(),
+            "legacy plan: same key as the CLI's case (c)"
+        );
+        assert_eq!(http.count(ENDPOINT), 1);
+
+        // Lookup failed, not known to be unified: usage summary, keeping the subject's previous
+        // legacy-plan key; a weekly-pool key (own or foreign) never goes on monthly windows.
+        let token = cursor_jwt("user_cursor_fail");
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session(&token)));
+        let jwt = CursorJwt::parse(&token, true).unwrap();
+        let http = Http::new(vec![
+            (PLAN_INFO_URL, 500, ""),
+            (XAI_TOKEN_URL, 500, ""),
+            (ENDPOINT, 200, SUMMARY),
+        ]);
+        let mut prev = Reading::new(&account(), NOW - 300);
+        prev.pool_key = jwt.plan_key();
+        let mut ctx = FetchContext::new(NOW, http.clone(), env.clone());
+        ctx.previous = Some(prev.clone());
+        let r = fetch(&account(), &ctx);
+        assert_eq!(r.status, ReadingStatus::Fresh);
+        assert_eq!(r.pool_key, jwt.plan_key());
+        prev.pool_key = Some("xs-0000000000000000".into());
+        ctx.previous = Some(prev);
+        assert_eq!(fetch(&account(), &ctx).pool_key, None);
+    }
+
+    /// A usage summary answering 0 %: must never be read or shown for a unified account.
+    const SUMMARY_ZERO: &str =
+        r#"{"membershipType":"pro","individualUsage":{"plan":{"totalPercentUsed":0}}}"#;
+
+    /// A unified reading at NOW, then a fetch 30 000 s later (token and plan info expired).
+    fn unified_then(
+        sub: &str,
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> (Reading, Reading, Arc<Http>) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let token = cursor_jwt(sub);
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session(&token)));
+        let first = fetch(
+            &account(),
+            &FetchContext::new(NOW, Http::new(unified_routes()), env.clone()),
+        );
+        assert_eq!(first.status, ReadingStatus::Fresh);
+        let http = Http::new(routes);
+        let mut ctx = FetchContext::new(NOW + 30_000, http.clone(), env);
+        ctx.previous = Some(first.clone());
+        let r = fetch(&account(), &ctx);
+        (first, r, http)
+    }
+
+    #[test]
+    fn a_unified_account_never_shows_the_monthly_summary_after_a_failed_lookup() {
+        // 500 everywhere: the weekly reading carried over, stale.
+        let (first, r, http) = unified_then(
+            "user_known_unified_500",
+            vec![
+                (PLAN_INFO_URL, 500, ""),
+                (XAI_TOKEN_URL, 500, ""),
+                (ENDPOINT, 200, SUMMARY_ZERO),
+            ],
+        );
+        assert_eq!(http.count(ENDPOINT), 0, "usage summary never asked");
+        assert_eq!(r.status, ReadingStatus::Stale);
+        assert_eq!(r.headline_percent(), Some(44.0));
+        assert_eq!((r.fetched_at, &r.pool_key), (NOW, &first.pool_key));
+        assert!(
+            !codenotch_core::pool::is_good(Some(&r)),
+            "a failing reading is not good"
+        );
+        // 429 on the exchange: rate limited, the weekly reading kept.
+        let (first, r, http) = unified_then(
+            "user_known_unified_429",
+            vec![
+                (PLAN_INFO_URL, 200, PLAN_MERGED),
+                (XAI_TOKEN_URL, 429, ""),
+                (ENDPOINT, 200, SUMMARY_ZERO),
+            ],
+        );
+        assert_eq!(http.count(ENDPOINT), 0);
+        assert!(matches!(
+            r.status,
+            ReadingStatus::RateLimited { until: Some(_) }
+        ));
+        assert_eq!(r.headline_percent(), Some(44.0));
+        assert_eq!(r.pool_key, first.pool_key);
+        // Refused: signed out with the rejection note, no monthly figure.
+        let (first, r, http) = unified_then(
+            "user_known_unified_401",
+            vec![(PLAN_INFO_URL, 401, ""), (ENDPOINT, 200, SUMMARY_ZERO)],
+        );
+        assert_eq!(http.count(ENDPOINT), 0);
+        assert_eq!(r.status, ReadingStatus::SignedOut);
+        assert_eq!(r.note.as_deref(), Some(NOTE_REJECTED));
+        assert_eq!(r.headline_percent(), None);
+        assert_eq!(r.pool_key, first.pool_key);
+        // Sign in again in the browser: signed out, no monthly figure.
+        let (_, r, http) = unified_then(
+            "user_known_unified_browser",
+            vec![
+                (PLAN_INFO_URL, 200, PLAN_MERGED),
+                (XAI_TOKEN_URL, 200, BROWSER),
+                (ENDPOINT, 200, SUMMARY_ZERO),
+            ],
+        );
+        assert_eq!(http.count(ENDPOINT), 0);
+        assert_eq!(r.status, ReadingStatus::SignedOut);
+    }
+
+    #[test]
+    fn known_unified_after_a_restart_from_the_saved_key() {
+        // A fresh process (subject unknown to the shared reader) with the saved weekly reading.
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let token = cursor_jwt("user_restart_unified");
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session(&token)));
+        let jwt = CursorJwt::parse(&token, true).unwrap();
+        let mut prev = Reading::fresh(
+            &account(),
+            NOW - 300,
+            vec![LimitWindow::new("credits", "Weekly limit", WindowKind::Weekly).used(30.0)],
+        );
+        prev.pool_key = jwt.unified_key();
+        prev.headline_window = Some("credits".into());
+        prev.status = ReadingStatus::Stale;
+        let http = Http::new(vec![
+            (PLAN_INFO_URL, 500, ""),
+            (XAI_TOKEN_URL, 500, ""),
+            (ENDPOINT, 200, SUMMARY_ZERO),
+        ]);
+        let mut ctx = FetchContext::new(NOW, http.clone(), env);
+        ctx.previous = Some(prev);
+        let r = fetch(&account(), &ctx);
+        assert_eq!(http.count(ENDPOINT), 0);
+        assert_eq!(r.headline_percent(), Some(30.0));
+        assert_eq!(r.pool_key, jwt.unified_key());
+    }
+
+    #[test]
+    fn one_token_exchange_serves_both_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path()).with_var("CODENOTCH_NO_SPAWN", "1");
+        let token = cursor_jwt("user_shared_exchange");
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session(&token)));
+        let auth = env.home_path(".grok/auth.json");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            json!({"cursor::session": {"key": token}}).to_string(),
+        )
+        .unwrap();
+        let http = Http::new(unified_routes());
+        let grok = codenotch_providers::GrokProvider.fetch(
+            &Account::new(ProviderKind::Grok, "Grok"),
+            &FetchContext::new(NOW, http.clone(), env.clone()),
+        );
+        let cursor = fetch(&account(), &FetchContext::new(NOW + 5, http.clone(), env));
+        assert_eq!(grok.pool_key, cursor.pool_key);
+        assert!(grok.pool_key.is_some());
+        assert_eq!(http.count(XAI_TOKEN_URL), 1, "one exchange for both");
+        assert_eq!(
+            http.count(GROK_BILLING_URL),
+            1,
+            "one billing answer for both"
+        );
+        assert_eq!(http.count(PLAN_INFO_URL), 1);
+    }
+
+    #[test]
+    fn a_plain_token_never_goes_to_cursor_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        make_db_in(&env.appdata.join("Cursor"), &rows(&session("opaque-token")));
+        let http = Http::new(unified_routes());
+        let r = fetch(&account(), &FetchContext::new(NOW, http.clone(), env));
+        assert_eq!(r.pool_key, None);
+        assert_eq!(http.count("https://api2.cursor.sh"), 0);
+        assert_eq!(http.count(ENDPOINT), 1);
     }
 }

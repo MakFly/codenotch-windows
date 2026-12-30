@@ -3,9 +3,11 @@
 //! period on the left, provider and model on the right); the overview, one untitled surface of
 //! six figures in a 3 × 2 grid (2 × 3 on a narrow page) divided by hairlines, and under it the
 //! models without a public price when there are some; then "Evolution", "Activity", "By model"
-//! and "Activity hours"; last the "Plans" section (`SettingsView::plans_section`, in
+//! and "Activity hours"; then the "Plans" section (`SettingsView::plans_section`, in
 //! `pages.rs`): per Claude Code / Codex plan, used vs paid over the period on one meter next to
-//! its monthly price field, and the dollar rate.
+//! its monthly price field, and the dollar rate; last the "Machines" section
+//! (`pages_remote.rs`). With a remote machine configured, a third select filters every figure
+//! on one machine (plans stay per account: no paid comparison then).
 //!
 //! Opening the page with nothing computed asks the engine once by itself; a refresh keeps the
 //! previous figures on screen (dimmed) until the new summary arrives. Refresh lives in the
@@ -273,15 +275,18 @@ impl SettingsView {
             self.analytics_requested = None;
         }
         let view = logic::analytics_view(summary, self.analytics_requested);
+        // The machine first (it narrows the providers and models offered).
+        let machines = stats::machine_choices(lang, &self.edited.settings.remote_machines);
+        self.stats.reconcile_machine(&machines);
         let models = summary
-            .map(|s| s.detail.models_in(&s.detail.period_from, &s.detail.today))
+            .map(|s| stats::models_on(&s.detail, self.stats.machine.as_deref()))
             .unwrap_or_default();
         self.stats.reconcile(&models);
 
         let mut page = div()
             .flex()
             .flex_col()
-            .child(self.stats_filters(&models, t_, lang, cx));
+            .child(self.stats_filters(&models, &machines, t_, lang, window, cx));
         let error_note = |msg: &str| {
             note(
                 t_.destructive,
@@ -340,7 +345,13 @@ impl SettingsView {
             AnalyticsView::Figures { .. } | AnalyticsView::Empty { .. } => summary,
             _ => None,
         };
-        page.child(self.plans_section(plans_summary, snap, t_, lang, window, cx))
+        let machine_caption =
+            stats::plans_machine_caption(lang, &self.stats, &self.edited.settings.remote_machines);
+        page.child(
+            self.plans_section(plans_summary, snap, t_, lang, window, cx)
+                .children(machine_caption.map(|c| caption(t_, c))),
+        )
+        .child(self.machines_section(snap, t_, lang, window, cx))
     }
 
     /// The page heading: the API-equivalent cost of the period against what the plans cost
@@ -368,7 +379,7 @@ impl SettingsView {
         if k.totals.tokens.total() == 0 {
             return plain;
         }
-        let eur = |v: f64| format::money(lang, v, "EUR");
+        let eur = |v: f64| stats::money_figure(lang, v, "EUR");
         let comparisons = logic::comparisons(sum, &self.edited, &snap.accounts);
         match stats::plan_ratio(&comparisons, &ui) {
             Some(r) => {
@@ -404,22 +415,40 @@ impl SettingsView {
                 (title, Some(detail))
             }
             None => {
-                let usd = |v: f64| format::money(lang, v, "USD");
+                let usd = |v: f64| stats::money_figure(lang, v, "USD");
                 let amount = logic::cost_text(k.totals.cost_usd, k.totals.unpriced_tokens, usd)
                     .replacen(LOWER_BOUND, &format!("{LOWER_BOUND}\u{a0}"), 1)
                     .replace("\u{a0} ", "\u{a0}");
-                let title = if k.period_days == 1 {
-                    tf(
+                let n = k.period_days.to_string();
+                // One machine chosen: its own API-equivalent cost (plans are not per machine).
+                let machine = ui.machine.as_deref().map(|id| {
+                    if id.is_empty() {
+                        t(lang, "this PC").to_string()
+                    } else {
+                        stats::machine_label(lang, id, &self.edited.settings.remote_machines)
+                    }
+                });
+                let title = match (machine, k.period_days == 1) {
+                    (Some(m), true) => tf(
+                        lang,
+                        "{amount} worth of API use on {machine} in the last 24 hours",
+                        &[("amount", &amount), ("machine", &m)],
+                    ),
+                    (Some(m), false) => tf(
+                        lang,
+                        "{amount} worth of API use on {machine} in the last {n} days",
+                        &[("amount", &amount), ("machine", &m), ("n", &n)],
+                    ),
+                    (None, true) => tf(
                         lang,
                         "{amount} worth of API use in the last 24 hours",
                         &[("amount", &amount)],
-                    )
-                } else {
-                    tf(
+                    ),
+                    (None, false) => tf(
                         lang,
                         "{amount} worth of API use in the last {n} days",
-                        &[("amount", &amount), ("n", &k.period_days.to_string())],
-                    )
+                        &[("amount", &amount), ("n", &n)],
+                    ),
                 };
                 (title, None)
             }
@@ -462,18 +491,37 @@ impl SettingsView {
             .on_click(self.on_analytics_refresh(cx))
     }
 
-    /// Filters row: the period as a toggle group on the left (longest first; a select in a
-    /// narrow window), the provider and model selects pushed to the right edge (they wrap
-    /// under it, still on the right, when the row is too narrow). A new period is saved and
-    /// recomputed.
+    /// Filters row: the period as a toggle group on the left (longest first), the provider,
+    /// model and machine selects pushed to the right edge (they wrap under it, still on the
+    /// right, when the row is too narrow). The machine select is there only with a remote
+    /// machine configured. The period folds into a select in a narrow window or when the row
+    /// would not fit on one line (`stats::period_folds`). A new period is saved and recomputed.
     fn stats_filters(
         &mut self,
         models: &[(codenotch_core::ProviderKind, String)],
+        machines: &[(String, String)],
         t_: &Theme,
         lang: Lang,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let st = &self.edited.settings;
+        let providers = stats::providers_of(models);
+        let provider_labels: Vec<String> = std::iter::once(t(lang, "All providers").to_string())
+            .chain(providers.iter().map(|p| p.display_name().to_string()))
+            .collect();
+        let pairs = stats::models_of(models, self.stats.provider.as_ref());
+        let model_labels: Vec<String> = std::iter::once(t(lang, "All models").to_string())
+            .chain(pairs.iter().map(|(_, m)| m.clone()))
+            .collect();
+        let machine_labels: Vec<String> = std::iter::once(t(lang, "All machines").to_string())
+            .chain(machines.iter().map(|(_, l)| l.clone()))
+            .collect();
+        let mut selects = vec![provider_labels.clone(), model_labels.clone()];
+        if !machines.is_empty() {
+            selects.push(machine_labels.clone());
+        }
+        let content_w = self.content_width(window, SETTINGS_STATS_MAX_W);
         let period: AnyElement = {
             let view = cx.entity().downgrade();
             let model = self.model.clone();
@@ -482,6 +530,7 @@ impl SettingsView {
             values.reverse();
             let selected = values.iter().position(|d| *d == st.analytics_days);
             let labels: Vec<String> = values.iter().map(|d| logic::days_label(lang, *d)).collect();
+            let folded = stats::period_folds(content_w, self.narrow, &labels, &selects);
             let pick = move |i: usize, _: &mut Window, cx: &mut gpui::App| {
                 let Some(days) = values.get(i).copied() else {
                     return;
@@ -501,7 +550,7 @@ impl SettingsView {
                 });
                 model.read(cx).send(Command::RefreshAnalytics);
             };
-            if self.narrow {
+            if folded {
                 ComboBox::new("period", labels, selected, *t_)
                     .on_change(pick)
                     .into_any_element()
@@ -512,11 +561,9 @@ impl SettingsView {
             }
         };
 
-        let providers = stats::providers_of(models);
         let provider = {
             let view = cx.entity().downgrade();
-            let mut labels = vec![t(lang, "All providers").to_string()];
-            labels.extend(providers.iter().map(|p| p.display_name().to_string()));
+            let labels = provider_labels;
             let selected = match &self.stats.provider {
                 None => Some(0),
                 Some(p) => providers.iter().position(|q| q == p).map(|i| i + 1),
@@ -537,9 +584,7 @@ impl SettingsView {
         };
         let model = {
             let view = cx.entity().downgrade();
-            let pairs = stats::models_of(models, self.stats.provider.as_ref());
-            let mut labels = vec![t(lang, "All models").to_string()];
-            labels.extend(pairs.iter().map(|(_, m)| m.clone()));
+            let labels = model_labels;
             let selected = match (&self.stats.provider, &self.stats.model) {
                 (Some(p), Some(m)) => pairs
                     .iter()
@@ -564,12 +609,32 @@ impl SettingsView {
                     });
                 })
         };
+        // Every machine, this PC, then the enabled remote machines.
+        let machine = (!machines.is_empty()).then(|| {
+            let view = cx.entity().downgrade();
+            let values: Vec<String> = machines.iter().map(|(id, _)| id.clone()).collect();
+            let selected = match &self.stats.machine {
+                None => Some(0),
+                Some(m) => values.iter().position(|id| id == m).map(|i| i + 1),
+            };
+            ComboBox::new("stats-machine", machine_labels, selected, *t_).on_change(
+                move |i, _, cx| {
+                    let choice = i.checked_sub(1).and_then(|i| values.get(i).cloned());
+                    let _ = view.update(cx, |this, cx| {
+                        if this.stats.machine != choice {
+                            this.stats.machine = choice;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        });
 
         div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(px(stats::FILTER_GAP))
             .child(period)
             .child(
                 div()
@@ -578,9 +643,10 @@ impl SettingsView {
                     .flex_wrap()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(px(stats::FILTER_GAP))
                     .child(provider)
-                    .child(model),
+                    .child(model)
+                    .children(machine),
             )
     }
 
@@ -947,7 +1013,7 @@ fn models_card(
     t_: &Theme,
     lang: Lang,
 ) -> Div {
-    let usd = move |v: f64| format::money(lang, v, "USD");
+    let usd = move |v: f64| stats::money_figure(lang, v, "USD");
     let shares = stats::model_shares(d, filter);
     let mut list = div().flex().flex_col().gap(px(14.)).p(px(CARD_PAD));
     for m in shares.iter().take(MODEL_ROWS) {

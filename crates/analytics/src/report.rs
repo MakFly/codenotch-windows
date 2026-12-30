@@ -15,7 +15,7 @@ use codenotch_core::{Account, Config, Settings};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cache::{Cache, Tokens};
+use crate::cache::{Cache, FileEntry, Tokens};
 use crate::pricing::{PriceTable, Rates};
 
 /// Average month length used to pro-rate plan prices (365.2425 / 12 days). Same value as
@@ -111,14 +111,41 @@ pub struct ModelReport {
     pub usage: Usage,
 }
 
-/// Usage of one project (working directory).
+/// Usage of one project (working directory) of one machine.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectReport {
+    /// `""` = this PC, else a remote machine id (the same folder on two machines is two rows).
+    pub machine: String,
     /// Full working directory as recorded (`""` = unknown). The UI shortens it for display.
     pub project: String,
     pub usage: Usage,
     pub per_cli: Vec<CliUsage>,
+}
+
+/// Usage of one machine over the period (`""` = this PC).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineReport {
+    pub machine: String,
+    /// Counts in the plan comparison (this PC, or a remote machine set to the same plans).
+    pub same_plans: bool,
+    pub usage: Usage,
+    pub per_cli: Vec<CliUsage>,
+    /// Transcript files with usage in the period.
+    pub sessions: u32,
+}
+
+/// What the analytics run found in a remote machine's cache file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCacheStats {
+    pub machine: String,
+    /// Last successful read (unix secs).
+    pub last_ok_at: Option<i64>,
+    /// Transcript files with usage.
+    pub sessions: u32,
+    pub skipped_zst: u32,
 }
 
 /// One local day.
@@ -176,6 +203,9 @@ pub struct ReportStats {
     pub elapsed_ms: u64,
     /// `false` when the cache could not be written (next run re-reads everything).
     pub cache_saved: bool,
+    /// Remote machines merged into the report and their cached transcript files.
+    pub remote_machines: u32,
+    pub remote_files: u32,
 }
 
 /// Everything the analytics view shows. `summary` is the core-facing subset.
@@ -188,8 +218,14 @@ pub struct AnalyticsReport {
     pub period_start: i64,
     pub generated_at: i64,
     pub usd_to_eur: f64,
+    /// Every enabled machine (this PC and the remote ones).
     pub total: Usage,
     pub per_cli: Vec<CliUsage>,
+    /// Per provider, the machines that draw on this PC's plans only (this PC and the remote
+    /// machines set to the same plans): what `plans` weighs.
+    pub plan_cli: Vec<CliUsage>,
+    /// This PC first, then the remote machines with usage, by id.
+    pub per_machine: Vec<MachineReport>,
     /// Most expensive first; unpriced models after priced ones, by tokens.
     pub per_model: Vec<ModelReport>,
     /// Most expensive first.
@@ -198,16 +234,19 @@ pub struct AnalyticsReport {
     pub per_day: Vec<DayReport>,
     /// Oldest first, the last 24 hours including the current one (zero-filled).
     pub per_hour: Vec<HourReport>,
-    /// Providers with a plan price in `planPricesEur`.
+    /// Providers with a plan price in `planPricesEur` (usage of `plan_cli`).
     pub plans: Vec<PlanComparison>,
     /// Model ids seen in the period without a price.
     pub unpriced_models: Vec<String>,
     /// Usage per UTC hour × scan root × provider × normalised model over the last
-    /// [`HOURLY_EXPORT_DAYS`] days, oldest first (see [`hourly_usage`]). Not shown by the
-    /// analytics page; not serialised.
+    /// [`HOURLY_EXPORT_DAYS`] days, oldest first (see [`hourly_usage`]). THIS PC ONLY: remote
+    /// machines never reach it (Teams exports it; people consented for this PC). Not shown by
+    /// the analytics page; not serialised.
     #[serde(skip)]
     pub hourly: Arc<Vec<HourlyUsage>>,
     pub stats: ReportStats,
+    /// The remote caches merged (enabled machines), filled by [`crate::compute_report`].
+    pub remote_caches: Vec<RemoteCacheStats>,
 }
 
 impl AnalyticsReport {
@@ -402,10 +441,45 @@ pub fn period_start<Tz: TimeZone>(tz: &Tz, now: i64, days: u32) -> i64 {
     )
 }
 
-/// Build the report from the cached buckets. Buckets are hour-aligned; an hour belongs to
-/// the local day its start falls in.
+/// The cached files of one remote machine, as merged into a report.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteSource<'a> {
+    /// `RemoteMachine::id`.
+    pub machine: &'a str,
+    pub same_plans: bool,
+    pub files: &'a BTreeMap<String, FileEntry>,
+}
+
+/// One source of buckets: (machine, counts for the plans, files).
+type Source<'a> = (&'a str, bool, &'a BTreeMap<String, FileEntry>);
+
+fn sources<'a>(cache: &'a Cache, remotes: &'a [RemoteSource<'a>]) -> Vec<Source<'a>> {
+    std::iter::once(("", true, &cache.files))
+        .chain(remotes.iter().map(|r| (r.machine, r.same_plans, r.files)))
+        .collect()
+}
+
+/// Build the report from this PC's cached buckets only (see [`build_with`]).
 pub fn build<Tz: TimeZone>(
     cache: &Cache,
+    prices: &PriceTable,
+    config: &Config,
+    plan_names: &HashMap<String, String>,
+    now: i64,
+    tz: &Tz,
+) -> AnalyticsReport {
+    build_with(cache, &[], prices, config, plan_names, now, tz)
+}
+
+/// Build the report from this PC's cached buckets and the remote machines' (`remotes`, the
+/// enabled ones). Buckets are hour-aligned; an hour belongs to the local day its start falls
+/// in. Totals, per CLI / model / project / day / hour and the detail count every machine; the
+/// plan comparison (`plan_cli`, `plans`, `summary.plan_per_provider`) only this PC and the
+/// machines set to the same plans; `hourly` (Teams) only this PC.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with<Tz: TimeZone>(
+    cache: &Cache,
+    remotes: &[RemoteSource<'_>],
     prices: &PriceTable,
     config: &Config,
     plan_names: &HashMap<String, String>,
@@ -445,11 +519,17 @@ pub fn build<Tz: TimeZone>(
 
     let mut total = Usage::default();
     let mut per_cli: Vec<CliUsage> = Vec::new();
+    let mut plan_cli: Vec<CliUsage> = Vec::new();
+    let mut machines: BTreeMap<&str, MachineReport> = BTreeMap::new();
     let mut models: BTreeMap<(String, String), ModelReport> = BTreeMap::new();
-    let mut projects: BTreeMap<String, ProjectReport> = BTreeMap::new();
+    let mut projects: BTreeMap<(&str, String), ProjectReport> = BTreeMap::new();
     let mut rate_cache: HashMap<String, Option<Rates>> = HashMap::new();
+    let all = sources(cache, remotes);
 
-    for entry in cache.files.values() {
+    for (machine, same_plans, entry) in all
+        .iter()
+        .flat_map(|(m, p, files)| files.values().map(move |e| (*m, *p, e)))
+    {
         let mut file_clis: Vec<ProviderKind> = Vec::new();
         for b in &entry.buckets {
             if b.hour < start || b.hour > now {
@@ -465,6 +545,16 @@ pub fn build<Tz: TimeZone>(
             }
             total.add_tokens(&tokens, rates);
             add_cli(&mut per_cli, &provider, &tokens, rates);
+            if same_plans {
+                add_cli(&mut plan_cli, &provider, &tokens, rates);
+            }
+            let mr = machines.entry(machine).or_insert_with(|| MachineReport {
+                machine: machine.to_string(),
+                same_plans,
+                ..Default::default()
+            });
+            mr.usage.add_tokens(&tokens, rates);
+            add_cli(&mut mr.per_cli, &provider, &tokens, rates);
 
             let m = models
                 .entry((b.cli.clone(), b.model.clone()))
@@ -477,8 +567,9 @@ pub fn build<Tz: TimeZone>(
             m.usage.add_tokens(&tokens, rates);
 
             let p = projects
-                .entry(b.project.clone())
+                .entry((machine, b.project.clone()))
                 .or_insert_with(|| ProjectReport {
+                    machine: machine.to_string(),
                     project: b.project.clone(),
                     ..Default::default()
                 });
@@ -498,14 +589,31 @@ pub fn build<Tz: TimeZone>(
                 }
             }
         }
-        for p in file_clis {
-            if let Some(c) = per_cli.iter_mut().find(|c| c.provider == p) {
-                c.sessions += 1;
+        let mut lists: Vec<&mut Vec<CliUsage>> = vec![&mut per_cli];
+        if same_plans {
+            lists.push(&mut plan_cli);
+        }
+        if let Some(m) = machines.get_mut(machine) {
+            if !file_clis.is_empty() {
+                m.sessions += 1;
+            }
+            lists.push(&mut m.per_cli);
+        }
+        for list in lists {
+            for p in &file_clis {
+                if let Some(c) = list.iter_mut().find(|c| &c.provider == p) {
+                    c.sessions += 1;
+                }
             }
         }
     }
 
     sort_cli(&mut per_cli);
+    sort_cli(&mut plan_cli);
+    let mut per_machine: Vec<MachineReport> = machines.into_values().collect();
+    for m in &mut per_machine {
+        sort_cli(&mut m.per_cli);
+    }
     for d in &mut per_day {
         sort_cli(&mut d.per_cli);
     }
@@ -537,7 +645,7 @@ pub fn build<Tz: TimeZone>(
         .into_iter()
         .filter_map(|p| {
             let month = provider_plan_eur(config, &p, plan_names)?;
-            let usage = per_cli
+            let usage = plan_cli
                 .iter()
                 .find(|c| c.provider == p)
                 .map(|c| c.usage)
@@ -566,7 +674,7 @@ pub fn build<Tz: TimeZone>(
         }
     }
     let detail = build_detail(
-        cache,
+        &all,
         &mut rate_cache,
         prices,
         now,
@@ -591,6 +699,18 @@ pub fn build<Tz: TimeZone>(
             })
             .collect(),
         per_day: daily,
+        plan_per_provider: remotes.iter().any(|r| !r.same_plans).then(|| {
+            plan_cli
+                .iter()
+                .map(|c| ProviderUsage {
+                    provider: c.provider.clone(),
+                    tokens: c.usage.tokens,
+                    cost_usd: c.usage.cost_usd,
+                    sessions: c.sessions,
+                    unpriced_tokens: c.usage.unpriced_tokens,
+                })
+                .collect()
+        }),
         per_model: per_model
             .iter()
             .map(|m| ModelUsage {
@@ -612,6 +732,8 @@ pub fn build<Tz: TimeZone>(
         usd_to_eur: fx,
         total,
         per_cli,
+        plan_cli,
+        per_machine,
         per_model,
         per_project,
         per_day,
@@ -620,11 +742,13 @@ pub fn build<Tz: TimeZone>(
         unpriced_models,
         hourly: Arc::new(hourly_usage(cache, now)),
         stats: ReportStats::default(),
+        remote_caches: Vec::new(),
     }
 }
 
 /// Usage per (UTC hour, scan root, provider, normalised model) over the last
-/// [`HOURLY_EXPORT_DAYS`] days up to `now`, oldest first. Every project and every transcript
+/// [`HOURLY_EXPORT_DAYS`] days up to `now`, oldest first, from THIS PC's cache only (remote
+/// machines are never exported). Every project and every transcript
 /// file of a root adds to the same row (Codex `sessions` and `archived_sessions` are two
 /// roots); the project is dropped.
 pub fn hourly_usage(cache: &Cache, now: i64) -> Vec<HourlyUsage> {
@@ -669,10 +793,10 @@ fn local_slot<Tz: TimeZone>(tz: &Tz, ts: i64) -> (String, u8, u8) {
     }
 }
 
-/// The statistics fact tables: per (local date, cli, model) over `fact_days(days)` days, the
-/// weekday × hour grid over the period, and one session row per file.
+/// The statistics fact tables: per (local date, machine, cli, model) over `fact_days(days)`
+/// days, the machine × weekday × hour grid over the period, and one session row per file.
 fn build_detail<Tz: TimeZone>(
-    cache: &Cache,
+    all: &[Source<'_>],
     rate_cache: &mut HashMap<String, Option<Rates>>,
     prices: &PriceTable,
     now: i64,
@@ -691,11 +815,14 @@ fn build_detail<Tz: TimeZone>(
     let previous_from = previous_to - Duration::days(i64::from(days.saturating_sub(1)));
 
     let mut slots: HashMap<i64, (String, u8, u8)> = HashMap::new();
-    let mut facts: BTreeMap<(String, String, String), (Usage, u32)> = BTreeMap::new();
-    let mut hours: BTreeMap<(String, String, u8, u8), Usage> = BTreeMap::new();
+    let mut facts: BTreeMap<(String, &str, String, String), (Usage, u32)> = BTreeMap::new();
+    let mut hours: BTreeMap<(&str, String, String, u8, u8), Usage> = BTreeMap::new();
     let mut sessions: Vec<SessionFact> = Vec::new();
 
-    for entry in cache.files.values() {
+    for (machine, entry) in all
+        .iter()
+        .flat_map(|(m, _, files)| files.values().map(move |e| (*m, e)))
+    {
         // cli → (date, model) pairs of this file.
         let mut active: BTreeMap<&str, BTreeSet<(String, String)>> = BTreeMap::new();
         for b in &entry.buckets {
@@ -714,7 +841,7 @@ fn build_detail<Tz: TimeZone>(
                 continue;
             }
             let f = facts
-                .entry((date.clone(), b.cli.clone(), b.model.clone()))
+                .entry((date.clone(), machine, b.cli.clone(), b.model.clone()))
                 .or_default();
             f.0.add_tokens(&tokens, rates);
             let pair = (date.clone(), b.model.clone());
@@ -723,13 +850,14 @@ fn build_detail<Tz: TimeZone>(
             }
             if date >= period_from {
                 hours
-                    .entry((b.cli.clone(), b.model.clone(), weekday, hour))
+                    .entry((machine, b.cli.clone(), b.model.clone(), weekday, hour))
                     .or_default()
                     .add_tokens(&tokens, rates);
             }
         }
         for (cli, pairs) in active {
             sessions.push(SessionFact {
+                machine: machine.to_string(),
                 provider: provider_of(cli),
                 activity: pairs
                     .into_iter()
@@ -741,8 +869,9 @@ fn build_detail<Tz: TimeZone>(
 
     let mut facts: Vec<UsageFact> = facts
         .into_iter()
-        .map(|((date, cli, model), (u, sessions))| UsageFact {
+        .map(|((date, machine, cli, model), (u, sessions))| UsageFact {
             date,
+            machine: machine.to_string(),
             provider: provider_of(&cli),
             model,
             tokens: u.tokens,
@@ -756,10 +885,12 @@ fn build_detail<Tz: TimeZone>(
             .cmp(&b.date)
             .then(cli_rank(&a.provider).cmp(&cli_rank(&b.provider)))
             .then(a.model.cmp(&b.model))
+            .then(a.machine.cmp(&b.machine))
     });
     let mut hours: Vec<HourCell> = hours
         .into_iter()
-        .map(|((cli, model, weekday, hour), u)| HourCell {
+        .map(|((machine, cli, model, weekday, hour), u)| HourCell {
+            machine: machine.to_string(),
             provider: provider_of(&cli),
             model,
             weekday,
@@ -775,6 +906,7 @@ fn build_detail<Tz: TimeZone>(
             .then(a.model.cmp(&b.model))
             .then(a.weekday.cmp(&b.weekday))
             .then(a.hour.cmp(&b.hour))
+            .then(a.machine.cmp(&b.machine))
     });
     sessions.sort_by_key(|s| cli_rank(&s.provider));
 
@@ -1484,6 +1616,233 @@ mod tests {
         );
         assert!(rows.iter().all(|h| h.hour % 3600 == 0));
         assert_eq!(rows[0].source, "r");
+    }
+
+    /// A remote machine's file with the same project path, model and hour as a local one.
+    fn two_machines() -> (
+        Cache,
+        BTreeMap<String, FileEntry>,
+        BTreeMap<String, FileEntry>,
+    ) {
+        let mut local = FileEntry::default();
+        local.buckets.push(bucket(
+            "2026-11-12T09:00:00Z",
+            "claude",
+            "claude-opus-5-5",
+            "/w/app",
+            tok(0, 1_000_000), // 20 USD
+        ));
+        let mut cache = Cache::empty();
+        cache.files.insert("C:\\l.jsonl".into(), local);
+        let mut dev = BTreeMap::new();
+        let mut e = FileEntry::default();
+        e.buckets.push(bucket(
+            "2026-11-12T09:00:00Z",
+            "claude",
+            "claude-opus-5-5",
+            "/w/app",
+            tok(0, 2_000_000), // 40 USD
+        ));
+        e.buckets.push(bucket(
+            "2026-11-12T08:00:00Z",
+            "codex",
+            "gpt-5",
+            "/w/cli",
+            tok(10, 1),
+        ));
+        dev.insert("claude:.claude/p/r.jsonl".to_string(), e);
+        let mut ci = BTreeMap::new();
+        let mut c = FileEntry::default();
+        c.buckets.push(bucket(
+            "2026-11-12T07:00:00Z",
+            "claude",
+            "claude-opus-5-5",
+            "/ci",
+            tok(0, 500_000), // 10 USD
+        ));
+        ci.insert("claude:.claude/q/c.jsonl".to_string(), c);
+        (cache, dev, ci)
+    }
+
+    #[test]
+    fn remote_machines_add_to_totals_but_only_same_plans_ones_to_the_plan_comparison() {
+        use codenotch_core::analytics::UsageFilter;
+        let tz = FixedOffset::east_opt(0).expect("tz");
+        let now = ts("2026-11-12T10:30:00Z");
+        let (cache, dev, ci) = two_machines();
+        let remotes = [
+            RemoteSource {
+                machine: "m-dev",
+                same_plans: true,
+                files: &dev,
+            },
+            RemoteSource {
+                machine: "m-ci",
+                same_plans: false,
+                files: &ci,
+            },
+        ];
+        let mut cfg = config(7);
+        cfg.settings
+            .plan_prices_eur
+            .insert("claude".into(), Value::from(100.0));
+        let r = build_with(
+            &cache,
+            &remotes,
+            &PriceTable::builtin(),
+            &cfg,
+            &HashMap::new(),
+            now,
+            &tz,
+        );
+        // Totals: every machine.
+        assert_eq!(r.total.tokens.output, 3_500_001);
+        assert!((r.per_cli[0].usage.cost_usd - 70.0).abs() < 1e-9);
+        assert_eq!(r.per_cli[0].sessions, 3);
+        // Plans: this PC and "dev" (same plans), not "ci".
+        assert!((r.plan_cli[0].usage.cost_usd - 60.0).abs() < 1e-9);
+        assert_eq!(r.plan_cli[0].sessions, 2);
+        let claude = r
+            .plans
+            .iter()
+            .find(|p| p.provider == ProviderKind::Claude)
+            .expect("plan");
+        assert!((claude.api_cost_usd - 60.0).abs() < 1e-9);
+        let plan_usage = r.summary.plan_usage();
+        assert!((plan_usage[0].cost_usd - 60.0).abs() < 1e-9);
+        assert!((r.summary.per_provider[0].cost_usd - 70.0).abs() < 1e-9);
+        // Per machine, this PC first.
+        assert_eq!(
+            r.per_machine
+                .iter()
+                .map(|m| (m.machine.as_str(), m.same_plans, m.sessions))
+                .collect::<Vec<_>>(),
+            [("", true, 1), ("m-ci", false, 1), ("m-dev", true, 1)]
+        );
+        // The same folder on two machines is two project rows.
+        assert_eq!(
+            r.per_project
+                .iter()
+                .filter(|p| p.project == "/w/app")
+                .map(|p| p.machine.as_str())
+                .collect::<Vec<_>>(),
+            ["m-dev", ""]
+        );
+        // Detail: one row per machine; filters by machine add up.
+        let d = &r.summary.detail;
+        let facts: Vec<(&str, &str)> = d
+            .facts
+            .iter()
+            .filter(|f| f.model == "claude-opus-5-5")
+            .map(|f| (f.date.as_str(), f.machine.as_str()))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("2026-11-12", ""),
+                ("2026-11-12", "m-ci"),
+                ("2026-11-12", "m-dev")
+            ]
+        );
+        let all = d.period_totals(&UsageFilter::all());
+        assert_eq!(all.tokens, r.total.tokens);
+        // One session row per file and CLI ("dev" has a Claude and a Codex one).
+        assert_eq!(all.sessions, 4);
+        let mut sum = 0;
+        for m in d.machines_in(&d.period_from, &d.today) {
+            sum += d
+                .period_totals(&UsageFilter::all().on_machines([m.clone()]))
+                .tokens
+                .total();
+        }
+        assert_eq!(sum, all.tokens.total());
+        assert_eq!(
+            d.machines_in(&d.period_from, &d.today),
+            ["", "m-ci", "m-dev"]
+        );
+        let plans_only = UsageFilter::provider(ProviderKind::Claude).on_machines(["", "m-dev"]);
+        assert_eq!(d.period_totals(&plans_only).tokens.output, 3_000_000);
+        assert_eq!(d.period_totals(&plans_only).sessions, 2);
+        // The week-hour grid follows the same filter.
+        let grid: u64 = d.week_hour_tokens(&plans_only).iter().flatten().sum();
+        assert_eq!(grid, 3_000_000);
+        let every: u64 = d
+            .week_hour_tokens(&UsageFilter::all())
+            .iter()
+            .flatten()
+            .sum();
+        assert_eq!(every, r.total.tokens.total());
+        // Series and model shares merge machines into one line per model.
+        let series = d.series(
+            &UsageFilter::all(),
+            &d.period_from,
+            &d.today,
+            codenotch_core::SeriesBy::Model,
+        );
+        let opus = series
+            .iter()
+            .filter(|s| s.model.as_deref() == Some("claude-opus-5-5"))
+            .collect::<Vec<_>>();
+        assert_eq!(opus.len(), 1);
+        assert_eq!(opus[0].total.tokens.output, 3_500_000);
+        let daily = d.daily(&UsageFilter::all(), &d.today, &d.today);
+        assert_eq!(daily[0].1.sessions, 4);
+    }
+
+    #[test]
+    fn all_machines_on_the_same_plans_need_no_separate_plan_usage() {
+        let tz = FixedOffset::east_opt(0).expect("tz");
+        let now = ts("2026-11-12T10:30:00Z");
+        let (cache, dev, _) = two_machines();
+        let remotes = [RemoteSource {
+            machine: "m-dev",
+            same_plans: true,
+            files: &dev,
+        }];
+        let r = build_with(
+            &cache,
+            &remotes,
+            &PriceTable::builtin(),
+            &config(7),
+            &HashMap::new(),
+            now,
+            &tz,
+        );
+        assert_eq!(r.summary.plan_per_provider, None);
+        assert_eq!(r.summary.plan_usage(), &r.summary.per_provider[..]);
+        assert_eq!(r.plan_cli, r.per_cli);
+    }
+
+    #[test]
+    fn remote_usage_never_reaches_the_hourly_export() {
+        let tz = FixedOffset::east_opt(0).expect("tz");
+        let now = ts("2026-11-12T10:30:00Z");
+        let (cache, dev, ci) = two_machines();
+        let remotes = [
+            RemoteSource {
+                machine: "m-dev",
+                same_plans: true,
+                files: &dev,
+            },
+            RemoteSource {
+                machine: "m-ci",
+                same_plans: false,
+                files: &ci,
+            },
+        ];
+        let r = build_with(
+            &cache,
+            &remotes,
+            &PriceTable::builtin(),
+            &config(7),
+            &HashMap::new(),
+            now,
+            &tz,
+        );
+        assert_eq!(*r.hourly, hourly_usage(&cache, now));
+        let exported: u64 = r.hourly.iter().map(|h| h.tokens.output).sum();
+        assert_eq!(exported, 1_000_000, "this PC only");
+        assert!(r.hourly.iter().all(|h| h.source == "r"));
     }
 
     #[test]

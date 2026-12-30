@@ -166,12 +166,14 @@ pub struct LocalIdentity {
 }
 
 impl LocalIdentity {
-    /// Fill the reading's missing identity / plan (a value the fetch found always wins).
+    /// Fill the reading's missing identity / plan (a value the fetch found always wins). A
+    /// reading of the unified Grok Build pool never takes a local plan: the files cache the
+    /// legacy one ("SuperGrok", "Pro"), not the X Subscription plan.
     pub fn fill(&self, reading: &mut Reading) {
         if reading.identity.is_none() {
             reading.identity.clone_from(&self.identity);
         }
-        if reading.plan.is_none() {
+        if reading.plan.is_none() && !crate::pool::reading_is_unified(Some(reading)) {
             reading.plan.clone_from(&self.plan);
         }
     }

@@ -75,6 +75,7 @@ fn reading_with(at: i64, windows: Vec<LimitWindow>) -> Reading {
         error: None,
         headline_window: None,
         weekly_window: None,
+        pool_key: None,
     }
 }
 
@@ -1151,4 +1152,122 @@ fn notifier_new_has_no_toast_backend() {
     assert!(n
         .send_test(TestTarget::Toast, &Settings::default())
         .is_err());
+}
+
+// ------------------------------------------------------------------------------------------
+// Shared usage pools (Grok Build seen from the CLI and the desktop app)
+// ------------------------------------------------------------------------------------------
+
+/// A reading of `account` on the unified pool `key`.
+fn pooled(account: &str, provider: ProviderKind, at: i64, used: f64, key: &str) -> Reading {
+    let mut r = reading(at, Some(used), Some(R1));
+    r.account_id = account.into();
+    r.provider = provider;
+    r.pool_key = Some(key.into());
+    r
+}
+
+#[test]
+fn a_shared_pool_is_alerted_once_whichever_account_read_it() {
+    const KEY: &str = "xs-0011223344556677";
+    let mut r = rig();
+    let mut grok = Account::new(ProviderKind::Grok, "Grok");
+    grok.id = "grok-1".into();
+    let mut cursor = Account::new(ProviderKind::Cursor, "Cursor");
+    cursor.id = "cursor-1".into();
+    r.n.set_accounts(&[grok, cursor]);
+    let feed = |r: &mut Rig, reading: Reading, prev: Option<&Reading>| {
+        let input = AlertInput {
+            previous: prev,
+            reading: &reading,
+            history: &[],
+            settings: &r.settings,
+            desktop: r.desktop,
+            now: reading.fetched_at,
+        };
+        r.n.process_pooled(&input, &mut r.state, KEY)
+    };
+    let g1 = pooled("grok-1", ProviderKind::Grok, NOW, 70.0, KEY);
+    assert!(feed(&mut r, g1.clone(), None).is_empty());
+    let g2 = pooled("grok-1", ProviderKind::Grok, NOW + 60, 85.0, KEY);
+    let ev = feed(&mut r, g2.clone(), Some(&g1));
+    assert_eq!(kinds(&ev), [AlertKind::Warn]);
+    let a = alerts(&ev)[0];
+    assert_eq!(a.account_id, "grok-1", "the shown account's id");
+    assert_eq!(a.title, "Grok Build: Current session at 85%");
+    // The Grok account fails; the desktop app's account is shown and reads the same pool: no
+    // second alert for the same crossing.
+    let c1 = pooled("cursor-1", ProviderKind::Cursor, NOW + 120, 86.0, KEY);
+    assert!(feed(&mut r, c1.clone(), None).is_empty());
+    let c2 = pooled("cursor-1", ProviderKind::Cursor, NOW + 180, 88.0, KEY);
+    assert!(feed(&mut r, c2, Some(&c1)).is_empty());
+    // A new crossing is raised once, under the account that read it.
+    let c3 = pooled("cursor-1", ProviderKind::Cursor, NOW + 240, 96.0, KEY);
+    let ev = feed(&mut r, c3, None);
+    assert_eq!(kinds(&ev), [AlertKind::Critical]);
+    assert_eq!(alerts(&ev)[0].account_id, "cursor-1");
+    let g3 = pooled("grok-1", ProviderKind::Grok, NOW + 300, 97.0, KEY);
+    assert!(feed(&mut r, g3, Some(&g2)).is_empty(), "no double alert");
+    assert_eq!(r.toast.shown().len(), 2);
+    assert!(r.state.alerts_sent.keys().all(|k| k.starts_with("pool:")));
+}
+
+#[test]
+fn a_typed_name_wins_over_grok_build() {
+    let mut r = rig();
+    let mut grok = Account::new(ProviderKind::Grok, "Work Grok");
+    grok.id = "grok-1".into();
+    r.n.set_accounts(&[grok]);
+    let g1 = pooled("grok-1", ProviderKind::Grok, NOW, 70.0, "xs-1");
+    r.prev = None;
+    r.feed(g1);
+    let ev = r.feed(pooled("grok-1", ProviderKind::Grok, NOW + 60, 85.0, "xs-1"));
+    assert_eq!(alerts(&ev)[0].title, "Work Grok: Current session at 85%");
+}
+
+#[test]
+fn alerts_already_sent_carry_over_to_the_pool_and_pool_entries_are_pruned() {
+    const KEY: &str = "cp-0011223344556677";
+    let mut r = rig();
+    // 0.3: the warn of this period was already sent for the account.
+    r.state
+        .alerts_sent
+        .insert(format!("acc-1/session/warn/{R1}"), NOW - 600);
+    r.state
+        .alerts_sent
+        .insert("other/session/warn/none".into(), NOW - 600);
+    let mut prev = reading(NOW, Some(70.0), Some(R1));
+    prev.pool_key = Some(KEY.into());
+    let mut now_r = reading(NOW + 60, Some(85.0), Some(R1));
+    now_r.pool_key = Some(KEY.into());
+    let input = AlertInput {
+        previous: Some(&prev),
+        reading: &now_r,
+        history: &[],
+        settings: &r.settings,
+        desktop: r.desktop,
+        now: NOW + 60,
+    };
+    let ev = r.n.process_pooled(&input, &mut r.state, KEY);
+    assert!(alerts(&ev).is_empty(), "not repeated after the update");
+    assert!(r
+        .state
+        .alerts_sent
+        .contains_key(&format!("pool:{KEY}/session/warn/{R1}")));
+    assert!(!r.state.alerts_sent.keys().any(|k| k.starts_with("acc-1/")));
+    assert!(r.state.alerts_sent.contains_key("other/session/warn/none"));
+    // Pruned like account entries.
+    let later = NOW + ALERTS_SENT_KEEP_SECS + 3_600;
+    let mut fresh = reading(later, Some(10.0), Some(later + 3_600));
+    fresh.pool_key = Some(KEY.into());
+    let input = AlertInput {
+        previous: None,
+        reading: &fresh,
+        history: &[],
+        settings: &r.settings,
+        desktop: r.desktop,
+        now: later,
+    };
+    r.n.process_pooled(&input, &mut r.state, KEY);
+    assert!(!r.state.alerts_sent.keys().any(|k| k.starts_with("pool:")));
 }

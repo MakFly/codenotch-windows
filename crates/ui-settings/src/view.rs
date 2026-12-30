@@ -49,6 +49,8 @@ pub(crate) enum Field {
     UpdateUrl,
     TeamsEndpoint,
     TeamsInvite,
+    /// The SSH host of a remote machine to add (Analytics, Machines).
+    RemoteHost,
 }
 
 pub(crate) struct Inputs {
@@ -64,6 +66,7 @@ pub(crate) struct Inputs {
     pub update_url: Entity<InputState>,
     pub teams_endpoint: Entity<InputState>,
     pub teams_invite: Entity<InputState>,
+    pub remote_host: Entity<InputState>,
 }
 
 impl Inputs {
@@ -81,6 +84,7 @@ impl Inputs {
             Field::UpdateUrl => &self.update_url,
             Field::TeamsEndpoint => &self.teams_endpoint,
             Field::TeamsInvite => &self.teams_invite,
+            Field::RemoteHost => &self.remote_host,
         }
     }
 }
@@ -219,6 +223,8 @@ pub(crate) struct SettingsView {
     pub analytics_toast: Option<(ToastId, i64)>,
     /// Account id whose removal waits for confirmation (the alert dialog is open).
     pub confirm_remove: Option<String>,
+    /// Remote machine id whose removal waits for confirmation (the same dialog).
+    pub confirm_remove_machine: Option<String>,
     /// The dialog's buttons (Cancel has the focus when it opens).
     confirm_cancel: FocusHandle,
     confirm_ok: FocusHandle,
@@ -241,6 +247,8 @@ pub(crate) struct SettingsView {
     pub plan_errors: HashMap<String, &'static str>,
     /// Account id being renamed.
     pub renaming: Option<String>,
+    /// Remote machine id being renamed (the same rename field; never with `renaming`).
+    pub renaming_machine: Option<String>,
     pub adding_custom: bool,
     /// `generated_at` of the analytics shown when Refresh was pressed (0 = none).
     pub analytics_requested: Option<i64>,
@@ -311,7 +319,7 @@ pub(crate) fn sidebar_progress(outer_w: f32) -> f32 {
 }
 
 /// Every fixed text field.
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 13] = [
     Field::ChatId,
     Field::TelegramToken,
     Field::DiscordWebhook,
@@ -324,6 +332,7 @@ const FIELDS: [Field; 12] = [
     Field::UpdateUrl,
     Field::TeamsEndpoint,
     Field::TeamsInvite,
+    Field::RemoteHost,
 ];
 
 /// Sidebar pages, in order.
@@ -476,6 +485,7 @@ impl SettingsView {
             teams_endpoint: text(window, cx, s.teams_endpoint.clone(), "https://"),
             // An invite link is a secret until used: masked like the token fields.
             teams_invite: secret(window, cx, t(lang, "Paste your invite link")),
+            remote_host: text(window, cx, String::new(), "dev"),
         };
         let warn = cx.new(|_| {
             SliderState::new()
@@ -554,6 +564,7 @@ impl SettingsView {
             save_label: None,
             analytics_toast: None,
             confirm_remove: None,
+            confirm_remove_machine: None,
             confirm_cancel: cx.focus_handle(),
             confirm_ok: cx.focus_handle(),
             root_focus,
@@ -572,6 +583,7 @@ impl SettingsView {
             errors: HashMap::new(),
             plan_errors: HashMap::new(),
             renaming: None,
+            renaming_machine: None,
             adding_custom: false,
             analytics_requested: None,
             analytics_auto: false,
@@ -877,16 +889,67 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Ask before removing remote machine `id` (focus on Cancel).
+    pub fn open_remove_machine_confirm(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .edited
+            .settings
+            .remote_machines
+            .iter()
+            .any(|m| m.id == id)
+        {
+            return;
+        }
+        self.confirm_remove = None;
+        self.confirm_remove_machine = Some(id);
+        window.focus(&self.confirm_cancel);
+        cx.notify();
+    }
+
     pub fn cancel_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_remove.take().is_some() {
+        let account = self.confirm_remove.take().is_some();
+        let machine = self.confirm_remove_machine.take().is_some();
+        if account || machine {
             window.focus(&self.root_focus);
             cx.notify();
         }
     }
 
+    /// Remove the machine in the dialog: the engine drops it from the config and deletes the
+    /// history read from it; the edited copy drops it too (a later save must not add it back).
+    /// No undo: the history file is gone.
+    fn confirm_remove_machine_now(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.root_focus);
+        // Pending debounced edits go first, with the machine still in them (the engine removes
+        // it after).
+        self.flush(cx);
+        let _ = logic::apply(&mut self.edited, &Edit::RemoveRemoteMachine(id.clone()));
+        if self.renaming_machine.as_deref() == Some(id.as_str()) {
+            self.renaming_machine = None;
+        }
+        self.send(Command::RemoveRemoteMachine(id), cx);
+        let lang = self.lang();
+        self.toast_success(t(lang, "Machine removed").to_string(), cx);
+        cx.notify();
+    }
+
     /// Remove the account in the dialog, then offer an undo for 6 s. A custom endpoint's
     /// token is deleted only once the undo is no longer possible.
     pub fn confirm_remove_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.confirm_remove_machine.take() {
+            self.confirm_remove_machine_now(id, window, cx);
+            return;
+        }
         let Some(id) = self.confirm_remove.take() else {
             return;
         };
@@ -942,7 +1005,9 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.confirm_remove.is_none() || event.keystroke.modifiers.modified() {
+        if (self.confirm_remove.is_none() && self.confirm_remove_machine.is_none())
+            || event.keystroke.modifiers.modified()
+        {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -957,11 +1022,41 @@ impl SettingsView {
     /// panel with a semibold title, the description and Cancel (outline) / Remove (destructive)
     /// in a footer.
     fn render_remove_dialog(&self, t_: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.confirm_remove.clone()?;
-        let account = self.edited.account(&id)?;
         let lang = self.lang();
-        let name = account.name.clone();
-        let detected = !account.uses_custom_endpoint();
+        // (name, what the removal does, a further note).
+        let (name, body, extra) = if let Some(id) = self.confirm_remove_machine.as_deref() {
+            let m = self
+                .edited
+                .settings
+                .remote_machines
+                .iter()
+                .find(|m| m.id == id)?;
+            let name = m.label().to_string();
+            let body = crate::i18n::tf(
+                lang,
+                "{name} leaves Analytics and the history read from it is deleted from this PC. Nothing changes on the machine itself.",
+                &[("name", &name)],
+            );
+            let extra = t(
+                lang,
+                "Sessions the machine has already deleted cannot be read again if you add it back.",
+            )
+            .to_string();
+            (name, body, Some(extra))
+        } else {
+            let id = self.confirm_remove.clone()?;
+            let account = self.edited.account(&id)?;
+            let name = account.name.clone();
+            let body = crate::i18n::tf(
+                lang,
+                "{name} is removed from CodeNotch only. Its sign-in, its files and its profile folder stay on this PC, untouched by CodeNotch.",
+                &[("name", &name)],
+            );
+            let extra = (!account.uses_custom_endpoint()).then(|| {
+                t(lang, "A detected account is not added back automatically: find it under Removed accounts to add it again.").to_string()
+            });
+            (name, body, extra)
+        };
         let backdrop = if t_.dark { 0.55 } else { 0.32 };
         let cancel = self.on_view(cx, |this, window, cx| this.cancel_remove(window, cx));
         let confirm = self.on_view(cx, |this, window, cx| this.confirm_remove_now(window, cx));
@@ -976,26 +1071,26 @@ impl SettingsView {
                     .line_height(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t_.foreground)
-                    .child(crate::i18n::tf(lang, "Remove “{name}”?", &[("name", &name)])),
+                    .child(crate::i18n::tf(
+                        lang,
+                        "Remove “{name}”?",
+                        &[("name", &name)],
+                    )),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(t_.muted_foreground)
-                    .child(crate::i18n::tf(
-                        lang,
-                        "{name} is removed from CodeNotch only. Its sign-in, its files and its profile folder stay on this PC, untouched by CodeNotch.",
-                        &[("name", &name)],
-                    )),
+                    .child(body),
             );
-        if detected {
+        if let Some(extra) = extra {
             text = text.child(
                 div()
                     .text_size(px(DESC_SIZE))
                     .line_height(px(16.))
                     .text_color(t_.muted_foreground)
-                    .child(t(lang, "A detected account is not added back automatically: find it under Removed accounts to add it again.").to_string()),
+                    .child(extra),
             );
         }
         // T3 Code's dialog: a 16 px-radius popover, the text block padded 24 px, the buttons
@@ -1303,6 +1398,7 @@ impl SettingsView {
                 Field::DiscordWebhook => self.save_secret(SecretKey::DiscordWebhook, window, cx),
                 Field::Rename => self.commit_rename(window, cx),
                 Field::TeamsInvite => self.teams_preview(cx),
+                Field::RemoteHost => self.add_remote_machine(window, cx),
                 Field::CustomName | Field::CustomUrl | Field::CustomToken => {
                     self.add_custom(window, cx)
                 }
@@ -1373,6 +1469,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.renaming = Some(id);
+        self.renaming_machine = None;
         self.errors.remove(&Field::Rename);
         let input = self.inputs.rename.clone();
         input.update(cx, |s, cx| {
@@ -1383,13 +1480,17 @@ impl SettingsView {
     }
 
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.renaming.clone() else {
+        if self.renaming.is_none() && self.renaming_machine.is_none() {
             return;
-        };
+        }
         match logic::validate_name(&self.value(Field::Rename, cx)) {
             Ok(name) => {
-                self.renaming = None;
-                self.commit(Edit::RenameAccount { id, name }, cx);
+                let edit = match (self.renaming.take(), self.renaming_machine.take()) {
+                    (Some(id), _) => Edit::RenameAccount { id, name },
+                    (None, Some(id)) => Edit::RenameRemoteMachine { id, name },
+                    (None, None) => return,
+                };
+                self.commit(edit, cx);
                 window.focus(&self.root_focus);
             }
             Err(e) => self.set_error(Field::Rename, Err(e)),
@@ -1399,7 +1500,66 @@ impl SettingsView {
 
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming = None;
+        self.renaming_machine = None;
         window.focus(&self.root_focus);
+        cx.notify();
+    }
+
+    /// Rename remote machine `id` in place (the shared rename field, focused).
+    pub fn start_rename_machine(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming = None;
+        self.renaming_machine = Some(id);
+        self.errors.remove(&Field::Rename);
+        let input = self.inputs.rename.clone();
+        input.update(cx, |s, cx| {
+            s.set_value(name, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Add the machine typed in the Machines section (Add, Enter): a valid SSH host not listed
+    /// yet, named after it. The field clears; the engine starts its first read by itself. A
+    /// connection test is not required.
+    pub fn add_remote_machine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.value(Field::RemoteHost, cx);
+        let Some(host) = logic::check_host_input(&text, &self.edited.settings.remote_machines)
+            .host()
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let machine = codenotch_core::RemoteMachine::new(host.clone(), host);
+        self.commit_with_label(
+            Edit::AddRemoteMachine(Box::new(machine)),
+            "Machine added",
+            cx,
+        );
+        self.inputs
+            .remote_host
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Test the host typed in the Machines section (nothing is saved).
+    pub fn test_remote_machine(&mut self, cx: &mut Context<Self>) {
+        let text = self.value(Field::RemoteHost, cx);
+        if let Some(host) =
+            logic::check_host_input(&text, &self.edited.settings.remote_machines).host()
+        {
+            self.send(
+                Command::TestRemoteMachine {
+                    ssh_host: host.to_string(),
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1662,7 +1822,7 @@ impl SettingsView {
         if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
             if self.cancel_drag(window, cx) {
                 // Escape during a card drag only cancels the drag.
-            } else if self.renaming.is_some() {
+            } else if self.renaming.is_some() || self.renaming_machine.is_some() {
                 self.cancel_rename(window, cx);
             } else {
                 self.close(window, cx);

@@ -312,19 +312,17 @@ impl OtherPoller {
             codex_names_path: codex.join("state_5.sqlite"),
             rollout: RolloutCache::default(),
             opencode: DbCache::new(opencode_db(&env)),
-            cursor: DbCache::new(
-                env.appdata
-                    .join("Cursor")
-                    .join("User")
-                    .join("globalStorage")
-                    .join("state.vscdb"),
-            ),
+            cursor: DbCache::new(cursor_state_db(&env)),
             providers: Vec::new(),
             env,
         }
     }
 
     pub fn set_providers(&mut self, providers: Vec<ProviderKind>) {
+        // The desktop app may have moved to the Grok Build folder since.
+        if providers.contains(&ProviderKind::Cursor) {
+            self.cursor.set_path(cursor_state_db(&self.env));
+        }
         self.providers = providers;
     }
 
@@ -476,6 +474,25 @@ impl OtherPoller {
             })
             .collect()
     }
+}
+
+/// The Cursor / Grok Build desktop app's state database, chosen like the Cursor provider does
+/// (`codenotch_core::paths::cursor_user_data`: Cursor's folder while it exists, else Grok Build's).
+pub fn cursor_state_db(env: &Env) -> PathBuf {
+    let has_session = |db: &Path| {
+        open_ro(db).is_some_and(|c| {
+            c.query_row(
+                "SELECT 1 FROM ItemTable WHERE key = 'cursorAuth/accessToken'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    };
+    codenotch_core::paths::vscdb_in(&codenotch_core::paths::cursor_user_data(
+        &env.appdata,
+        has_session,
+    ))
 }
 
 pub fn codex_home(env: &Env) -> PathBuf {
@@ -673,6 +690,36 @@ fn antigravity(env: &Env, now: i64) -> Vec<SessionInfo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_activity_reads_the_renamed_apps_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_test(dir.path());
+        let grok = codenotch_core::paths::vscdb_in(&env.appdata.join("Grok Build"));
+        let cursor = codenotch_core::paths::vscdb_in(&env.appdata.join("Cursor"));
+        assert_eq!(cursor_state_db(&env), cursor);
+        std::fs::create_dir_all(grok.parent().unwrap()).unwrap();
+        Connection::open(&grok)
+            .unwrap()
+            .execute_batch("CREATE TABLE ItemTable (key TEXT, value BLOB); INSERT INTO ItemTable VALUES ('cursorAuth/accessToken','t');")
+            .unwrap();
+        assert_eq!(cursor_state_db(&env), grok);
+        let mut poller = OtherPoller::new(env.clone());
+        assert_eq!(poller.cursor.path, grok);
+        // Cursor's own folder (without a session) does not win over a signed-in Grok Build.
+        std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+        Connection::open(&cursor)
+            .unwrap()
+            .execute_batch("CREATE TABLE ItemTable (key TEXT, value BLOB);")
+            .unwrap();
+        assert_eq!(cursor_state_db(&env), grok);
+        Connection::open(&cursor)
+            .unwrap()
+            .execute_batch("INSERT INTO ItemTable VALUES ('cursorAuth/accessToken','t');")
+            .unwrap();
+        poller.set_providers(vec![ProviderKind::Cursor]);
+        assert_eq!(poller.cursor.path, cursor);
+    }
+
     use super::*;
 
     fn now_ms() -> i64 {
