@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0 — 2026-12-31
+
+### Added
+
+- System page (Settings → System, `--settings-page=system`): cards for CPU, memory, GPU, disk and
+  network with the last minute as a graph; CPU and memory per AI agent (Claude Code, Codex,
+  OpenCode, Grok, Cursor) counting every process it started, each process once for its nearest
+  agent; the busiest apps, grouped by full path (the Claude desktop app and Claude Code stay apart),
+  each with its own icon (read from its file, or from its package's logo for Microsoft Store
+  apps; kept in memory only; a neutral icon when there is none), sorted by CPU or memory and searchable by name or PID; the listening TCP ports with their program,
+  PID and reach (this PC only or the network). "End" asks first, names the program (with its folder
+  when another program has the same name) and the number of processes, ends only those (a reused PID
+  is left alone) and says why when Windows refuses; it is not offered for core Windows processes or
+  CodeNotch, and CodeNotch never asks for elevation. Sampling runs only while the page is shown and
+  the window is not minimised (sampling itself: about 0.1 % of the CPU on a 16-thread PC). Nothing
+  it reads is saved, logged or sent, Team sync included; command lines are never read. `--demo`
+  shows made-up processes and cannot end a real one. In English and French.
+- Credit and licence for RustWTM (MIT), whose process, counter and network code was adapted.
+
+### Fixed
+
+- Single-line text that is cut with an ellipsis no longer stays reduced to "…" when its first layout
+  pass had no width (vendored GPUI, whole app).
+- Progress rings no longer show a grey fringe along the inner edge of their track in the light theme.
+
 ## 0.4.0 — 2026-12-30
 
 ### Added
