@@ -695,6 +695,99 @@ pub static FR: &[(&str, &str)] = &[
     ),
     ("This machine is already in the list", "Cette machine est déjà dans la liste"),
     ("This machine is no longer in the list", "Cette machine n'est plus dans la liste"),
+    // --- System page ---
+    ("Name or PID", "Nom ou PID"),
+    ("Port, program or PID", "Port, programme ou PID"),
+    ("End", "Terminer"),
+    (
+        "Not available: CodeNotch cannot read this PC's activity here.",
+        "Non disponible : CodeNotch ne peut pas lire l'activité de ce PC ici.",
+    ),
+    (
+        "The PC could not be read. Trying again every second.",
+        "Impossible de lire l'état du PC. Nouvel essai chaque seconde.",
+    ),
+    ("Memory", "Mémoire"),
+    ("Disk", "Disque"),
+    ("Network", "Réseau"),
+    ("{n} processes", "{n} processus"),
+    ("{used} of {total}", "{used} sur {total}"),
+    ("Read {rate}", "Lecture {rate}"),
+    ("Write {rate}", "Écriture {rate}"),
+    (
+        "{n} processes · {c} logical processors",
+        "{n} processus · {c} cœurs logiques",
+    ),
+    ("Most:", "En tête :"),
+    ("No program is using it", "Aucun programme ne l'utilise"),
+    ("Not in use", "Inutilisé"),
+    ("Busiest engine: {engine}", "Moteur le plus actif : {engine}"),
+    ("Engine: {engine}", "Moteur : {engine}"),
+    ("All engines idle", "Moteurs au repos"),
+    ("Compute", "Calcul"),
+    ("Copy", "Copie"),
+    ("Video decode", "Décodage vidéo"),
+    ("Video encode", "Encodage vidéo"),
+    ("Video processing", "Traitement vidéo"),
+    ("Received", "Reçu"),
+    ("Sent", "Envoyé"),
+    ("Peak {rate}", "Pic {rate}"),
+    ("Updates every second", "Actualisé chaque seconde"),
+    ("Windows does not report it", "Windows ne le fournit pas"),
+    ("Back to top", "Remonter en haut"),
+    ("Folder: {folder}", "Dossier : {folder}"),
+    ("Measuring…", "Mesure en cours…"),
+    ("Not available", "Non disponible"),
+    ("AI agents", "Agents IA"),
+    (
+        "Each agent with every process it started.",
+        "Chaque agent avec tous les processus qu'il a lancés.",
+    ),
+    ("No AI agent is running.", "Aucun agent IA n'est en cours d'exécution."),
+    ("{n} running", "{n} en cours"),
+    ("Busiest apps", "Applications les plus actives"),
+    ("Processes grouped by program.", "Processus regroupés par programme."),
+    ("No app matches “{q}”.", "Aucune application ne correspond à « {q} »."),
+    ("Show fewer", "Afficher moins"),
+    ("Show all ({n} more)", "Tout afficher ({n} de plus)"),
+    ("Programs listening on a TCP port.", "Programmes à l'écoute sur un port TCP."),
+    ("The list of ports cannot be read.", "La liste des ports ne peut pas être lue."),
+    ("No program listens on a TCP port.", "Aucun programme n'écoute sur un port TCP."),
+    ("No port matches “{q}”.", "Aucun port ne correspond à « {q} »."),
+    ("Program", "Programme"),
+    ("Reach", "Accès"),
+    ("Program unknown", "Programme inconnu"),
+    ("Processes", "Processus"),
+    ("Show processes", "Afficher les processus"),
+    ("Hide processes", "Masquer les processus"),
+    ("This PC only", "Ce PC uniquement"),
+    ("Reachable from the network", "Accessible depuis le réseau"),
+    ("End “{name}”?", "Terminer « {name} » ?"),
+    (
+        "{name} is closed at once, as Task Manager's End task does. Unsaved work in it is lost.",
+        "{name} est fermé immédiatement, comme avec « Fin de tâche » dans le Gestionnaire des tâches. Le travail non enregistré est perdu.",
+    ),
+    (
+        "Its {n} processes are closed at once, as Task Manager's End task does. Unsaved work in them is lost.",
+        "Ses {n} processus sont fermés immédiatement, comme avec « Fin de tâche » dans le Gestionnaire des tâches. Le travail non enregistré est perdu.",
+    ),
+    ("Processes it started keep running.", "Les processus qu'il a lancés continuent de tourner."),
+    ("already closed", "déjà fermé"),
+    ("needs administrator rights", "nécessite les droits d'administrateur"),
+    ("critical to Windows", "indispensable à Windows"),
+    ("a core Windows process or CodeNotch", "processus essentiel de Windows ou CodeNotch"),
+    ("error {code}", "erreur {code}"),
+    ("{name} had already closed", "{name} était déjà fermé"),
+    (
+        "{name} ended. Some processes had already closed.",
+        "{name} terminé. Certains processus étaient déjà fermés.",
+    ),
+    ("{name} ended", "{name} terminé"),
+    ("{name} was not ended: {why}", "{name} n'a pas été terminé : {why}"),
+    (
+        "{ended} of {total} processes of {name} ended. Not ended: {why}",
+        "{ended} processus de {name} terminés sur {total}. Non terminés : {why}",
+    ),
 ];
 
 #[cfg(test)]
@@ -745,6 +838,8 @@ mod tests {
             include_str!("pages_stats.rs"),
             include_str!("pages_remote.rs"),
             include_str!("pages_teams.rs"),
+            include_str!("pages_system.rs"),
+            include_str!("system.rs"),
             include_str!("stats.rs"),
             include_str!("lib.rs"),
         ];
@@ -761,6 +856,13 @@ mod tests {
             "Français",
             "Antigravity",
             "OK",
+            "CPU",
+            "GPU",
+            "Ports",
+            "Port",
+            "Agent",
+            "PID {pid}",
+            "3D",
         ];
         let mut missing = Vec::new();
         let mut calls = 0;
@@ -819,12 +921,40 @@ mod tests {
             Page::Appearance,
             Page::Notifications,
             Page::Analytics,
+            Page::System,
             Page::Teams,
             Page::General,
         ]
         .into_iter()
         .map(crate::view::page_title)
         .collect();
+        // System page labels passed through variables.
+        keys.extend([
+            "Memory",
+            "Disk",
+            "Network",
+            "This PC only",
+            "Reachable from the network",
+            // The cards' placeholder lines.
+            "Measuring…",
+            "Updates every second",
+            "Not available",
+            "Windows does not report it",
+        ]);
+        // GPU engine kinds ("3D" is the same in French).
+        use codenotch_core::monitor::GpuEngine;
+        keys.extend(
+            [
+                GpuEngine::Compute,
+                GpuEngine::Copy,
+                GpuEngine::VideoDecode,
+                GpuEngine::VideoEncode,
+                GpuEngine::VideoProcessing,
+            ]
+            .iter()
+            .filter_map(crate::system::engine_label),
+        );
+        assert_eq!(crate::system::engine_label(&GpuEngine::ThreeD), Some("3D"));
         keys.extend(
             [
                 Refusal::LastNotchAccount,

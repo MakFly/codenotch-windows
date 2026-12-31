@@ -12,6 +12,7 @@
 //! | [`chart`] | [`AreaChart`]: stacked area chart with hover cursor and tooltip (statistics page) |
 //! | [`tooltip`] | instant chart tooltip card, [`HoverGrid`] (heat grids), [`HoverTip`], [`SideTip`] (sidebar rail labels) |
 //! | [`ring`] | [`ring()`] element and the arc painter ([`paint_arc`], [`arc_polygon`]) |
+//! | [`sparkline`] | [`sparkline()`], [`sparkline_framed()`]: small filled graph of the last samples, gaps kept (System page) |
 //! | [`controls`] | settings controls: re-exports of `gpui-component` 0.5.0 + small helpers |
 //! | [`toast`] | react-hot-toast style [`toast::Toaster`] overlay (queue logic unit tested) |
 //! | [`window`] | transparent non-activating overlay windows, HWND styles, moves, work area |
@@ -24,6 +25,7 @@ pub mod controls;
 pub mod metrics;
 pub mod model;
 pub mod ring;
+pub mod sparkline;
 pub mod theme;
 pub mod toast;
 pub mod tooltip;
@@ -32,6 +34,7 @@ pub mod window;
 pub use chart::{AreaChart, ChartSeries};
 pub use model::UiModel;
 pub use ring::{arc_polygon, paint_arc, ring, ArcLayer, Cap, RingSpec};
+pub use sparkline::{sparkline, sparkline_framed, SparkFrame, SparkSeries};
 pub use theme::Theme;
 pub use tooltip::{tooltip_card, HoverGrid, HoverTip, SideTip, TipContent, TipRow};
 

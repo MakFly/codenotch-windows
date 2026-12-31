@@ -1110,7 +1110,10 @@ name = "codenotch-platform"
 version = "0.4.0"
 dependencies = [
  "codenotch-core",
+ "image",
  "log",
+ "roxmltree",
+ "tempfile",
  "tray-icon",
  "windows 0.61.3",
  "windows-sys 0.61.2",
@@ -1206,6 +1209,7 @@ dependencies = [
  "codenotch-core",
  "codenotch-ui-kit",
  "gpui",
+ "image",
  "log",
  "serde_json",
 ]

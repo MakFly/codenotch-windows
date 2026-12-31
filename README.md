@@ -87,6 +87,9 @@ addresses are made up.</sub>
   optional sound.
 - **Analytics**: tokens and API-equivalent cost per provider, model, project, day and hour from
   your local Claude Code and Codex transcripts, compared with what your plans cost.
+- **System page**: the PC's load (CPU, memory, GPU, disk, network), the CPU and memory of each AI
+  agent counting every process it started, the busiest apps and the programs listening on a port,
+  each with a confirmed "End". It reads the PC only while it is open.
 - **Claude Code hooks**: "working" and "waiting on you" states pushed by Claude Code itself;
   busy detection for Codex, Cursor, OpenCode and Antigravity.
 - **Settings window** in English and French, light, dark or system theme (after T3 Code's look,
@@ -306,7 +309,7 @@ in the settings for that. `make uninstall` removes the executables again (not yo
   strip and its card closes the card at once.
 - **Tray icon**: "Refresh all", "Settings…", "Game mode" and "Quit CodeNotch". Its tooltip can list
   the percentages.
-- **Settings window**: Accounts, Appearance, Notifications, Analytics and General pages. Ctrl+B
+- **Settings window**: Accounts, Analytics, System, Appearance, Notifications and General pages. Ctrl+B
   collapses the sidebar to an icon rail. The Accounts page opens with the account that runs out
   first before its reset, if any.
 - **Global shortcut** (Settings → General, for example `Ctrl+Alt+N`): show or hide the notch.
@@ -323,8 +326,8 @@ codenotch [--settings | --settings-page=<page> | --demo [--theme=<mode>] | --onc
 | (none) | Start the notch. |
 | `--silent` | Same as no argument. This is what "Open at login" registers. |
 | `--settings` | Start and open the settings window. |
-| `--settings-page=<page>` | Open the settings on `accounts`, `appearance`, `notifications`, `analytics`, `teams` or `general`. |
-| `--demo` | GUI on made-up figures for the providers found on this PC. No engine, no network, no single-instance lock. `--theme=light\|dark\|system` forces the theme. |
+| `--settings-page=<page>` | Open the settings on `accounts`, `appearance`, `notifications`, `analytics`, `system`, `teams` or `general`. |
+| `--demo` | GUI on made-up figures for the providers found on this PC. No engine, no network, no single-instance lock. The System page shows made-up processes and cannot end a real one. `--theme=light\|dark\|system` forces the theme. |
 | `--once` | Fetch every enabled account once, print one line each, exit. Writes nothing. |
 | `doctor` (or `--doctor`) | Print what the app sees on this machine (presence only, never a secret), exit. |
 | `--version` (or `-V`) | Print `codenotch 0.3.0`, exit. |
@@ -501,6 +504,48 @@ machine only when it is set to the same plans (`samePlans`, on by default: its u
 subscriptions). Sessions the machine deletes stay counted on this PC until they leave the period;
 an unreachable machine changes nothing in the figures. Remote usage is never sent to
 [Team sync](#team-sync).
+
+### System page
+
+Settings → System shows what the PC is doing, refreshed every second:
+
+- **Cards** for CPU (with the number of processes and logical processors), memory (used of
+  total), GPU (the busiest engine, as Task Manager, and its kind: 3D, video decode…), disk (the
+  busiest disk's active time, read and write) and network (received and sent on the hardware
+  adapters, with the last minute's peak). The CPU, memory and GPU cards also name the program
+  using them most. Each card has the last minute as a graph. A card says "Not available" when
+  this PC does not offer the counter, and shows a placeholder, never a false 0 %, until a rate
+  can be computed.
+- **AI agents**: one row per agent (Claude Code, Codex, OpenCode, Grok, Cursor) with the CPU,
+  memory and number of every process it started, `node`, `cargo` and the rest; expand it to list
+  them. A process counts once, for its nearest agent. Cursor's total includes the editor itself.
+- **Busiest apps**: processes grouped by program (by full path, so the Claude desktop app and
+  Claude Code stay apart), each with its own icon, sorted by CPU or memory, searchable by name or
+  PID. The first 15 are shown, then "Show all". Icons are read from the programs' files on this
+  PC (local drives only; a Microsoft Store app's from its package's logo), kept in memory while
+  the page is open, and never saved.
+- **Ports**: the TCP ports programs listen on, with the address, the program, its PID and whether
+  only this PC or the network can reach it. Search by port, program or PID.
+
+Once you scroll down the page, a "Back to top" button appears at the bottom right.
+
+"End" always asks first, naming the program and the number of processes, with its folder when
+another program has the same file name (the Claude desktop app and Claude Code are both
+`claude.exe`) and its PID when it is one process. Only the processes listed are ended (a PID
+reused since by another program is left alone); the processes they started keep running. It is
+not offered for core Windows processes or CodeNotch itself.
+
+Limits:
+
+- An agent is recognised by its program: `claude.exe`, `codex.exe`, `opencode.exe`, `grok.exe`,
+  `Cursor.exe`. An agent that runs as a Node.js script appears as Node.js under the busiest apps,
+  not as an agent (telling it apart would mean reading command lines, which CodeNotch does not).
+- CodeNotch never asks for administrator rights: a process of another user, an elevated one or a
+  protected one cannot be ended, and the message says so.
+- CPU figures are based on time and can differ slightly from Task Manager's, which also weighs
+  the clock speed.
+- Sampling stops when you leave the page, close the window or minimise it. Sampling itself costs
+  about 0.1 % of the CPU on the development PC (16 threads).
 
 ### Taskbar mode
 
@@ -841,6 +886,10 @@ input.
 transcripts (usage numbers, model ids, working directories and timestamps only — never message
 content), and the app's own history, state and analytics index.
 
+While the [System page](#system-page) is open it reads the running processes (names, paths, CPU
+and memory; never command lines) and the listening TCP ports. They stay in memory for the page: never
+saved, logged or sent, Team sync included.
+
 **Sent over the network:**
 
 - to each provider's own usage endpoint, with that provider's credential only: `api.anthropic.com`,
@@ -1065,10 +1114,10 @@ folder, `CARGO=` the cargo executable.
 | [`crates/analytics`](crates/analytics) | `codenotch-analytics` | Token and cost analytics from local Claude and Codex transcripts, and from other machines' over SSH (`remote`, with the read-only script `codenotch_remote.py` and the `remote_check` example). |
 | [`crates/activity`](crates/activity) | `codenotch-activity` | Hook server, transcript watcher, hooks installer, busy state. |
 | [`crates/hook`](crates/hook) | `codenotch-hook` | `codenotch-hook.exe`, the helper Claude Code calls. |
-| [`crates/platform`](crates/platform) | `codenotch-platform` | Win32 services: full-screen detection, autostart, hotkey, tray, single instance, Credential Manager, taskbar measurement. |
+| [`crates/platform`](crates/platform) | `codenotch-platform` | Win32 services: full-screen detection, autostart, hotkey, tray, single instance, Credential Manager, taskbar measurement, the System page's sampling (`monitor`, with the `monitor_cost` example). |
 | [`crates/ui-kit`](crates/ui-kit) | `codenotch-ui-kit` | GPUI shared kit: UI model, theme, bundled Inter font and Lucide / Tabler icons, ring painter, controls, toasts, overlay windows. |
 | [`crates/ui-notch`](crates/ui-notch) | `codenotch-ui-notch` | Notch pill, hover card, reset card, taskbar strip, provider marks. |
-| [`crates/ui-settings`](crates/ui-settings) | `codenotch-ui-settings` | Settings window (including the Teams page), onboarding, analytics view. |
+| [`crates/ui-settings`](crates/ui-settings) | `codenotch-ui-settings` | Settings window (including the Teams and System pages), onboarding, analytics view. |
 | [`crates/teams-schema`](crates/teams-schema) | `codenotch-teams-schema` | Team sync event contract: closed value sets, validation, JSON schema. |
 | [`crates/teams`](crates/teams) | `codenotch-teams` | Team sync client: privacy filter, durable outbox, revisions, pairing. No UI, no thread of its own. |
 | [`crates/engine`](crates/engine) | `codenotch-engine` | Scheduler, back-off, persistence, self-update, the Team sync worker; turns providers, activity and alerts into snapshots. |
@@ -1155,6 +1204,8 @@ skipped, never decrypted); Antigravity's token in Windows Credential Manager.
   are trademarks of their owners and identify the product whose usage is shown.
 - Look after [T3 Code](https://github.com/pingdotgg/t3code) (MIT, © T3 Tools Inc.): its dark and
   light appearance is reproduced; no code was copied.
+- The System page's sampling adapts parts of [RustWTM](https://github.com/RustWTM/RustWTM) (MIT,
+  © 2026 Ersin KOÇ): the process list, the GPU and disk counters, the network figures.
 - Typeface: [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1), embedded. Icons:
   [Lucide](https://lucide.dev) (ISC License), embedded unmodified, and one
   [Tabler](https://tabler.io/icons) icon (MIT License), its dots filled instead of stroked.

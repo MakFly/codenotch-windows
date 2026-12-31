@@ -481,6 +481,54 @@ impl Theme {
     }
 }
 
+/// A resource of the System page's cards, for its hue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Resource {
+    Cpu,
+    Memory,
+    Gpu,
+    Disk,
+    Network,
+}
+
+impl Resource {
+    pub const ALL: [Resource; 5] = [
+        Resource::Cpu,
+        Resource::Memory,
+        Resource::Gpu,
+        Resource::Disk,
+        Resource::Network,
+    ];
+}
+
+impl Theme {
+    /// Colour of a resource (gauge, graph, dot): one hue each (CPU blue, memory violet, GPU
+    /// green, disk amber, network teal), the same in both themes; 3:1 or better on the neutral
+    /// card ([`Theme::card`]), which carries no tint. Not a text colour. The network's received
+    /// line takes this colour, its sent line [`Theme::network_sent_color`].
+    pub fn resource_color(&self, r: Resource) -> Hsla {
+        let (h, s, l_light, l_dark) = match r {
+            Resource::Cpu => (218.0, 0.70, 0.48, 0.64),
+            Resource::Memory => (272.0, 0.52, 0.56, 0.72),
+            Resource::Gpu => (148.0, 0.50, 0.36, 0.52),
+            Resource::Disk => (36.0, 0.80, 0.40, 0.58),
+            Resource::Network => (182.0, 0.60, 0.34, 0.50),
+        };
+        hsla(h / 360.0, s, if self.dark { l_dark } else { l_light }, 1.0)
+    }
+
+    /// Colour of what the network sends (its arrow and its line), beside the received teal:
+    /// rose, apart from every resource hue; 3:1 or better on the card.
+    pub fn network_sent_color(&self) -> Hsla {
+        hsla(
+            338.0 / 360.0,
+            0.62,
+            if self.dark { 0.68 } else { 0.50 },
+            1.0,
+        )
+    }
+}
+
 /// (hue in degrees, saturation, lightness in light, lightness in dark) of a provider's series
 /// colour. Hues are spread so no two providers read alike; saturation is held back so the
 /// series sit with the neutral surfaces instead of glowing on them, and every series keeps
@@ -785,6 +833,35 @@ mod tests {
         }
         let other = ProviderKind::Other("acme".into());
         assert_eq!(d.provider_color(&other), d.provider_color(&other));
+    }
+
+    /// The cards are the neutral `card` surface: the dot, ring and graph colours (and the
+    /// network's sent rose) read on it, in both themes.
+    #[test]
+    fn resource_colours_read_on_the_card() {
+        for t in [Theme::light(), Theme::dark()] {
+            let sent = t.network_sent_color();
+            for c in Resource::ALL
+                .map(|r| t.resource_color(r))
+                .into_iter()
+                .chain([sent])
+            {
+                let k = contrast(c, t.card);
+                assert!(k >= 3.0, "{:06x} on the card: {k:.2}", hex(c));
+            }
+            // Distinct hues, 30 degrees apart at least, the sent rose included.
+            let hues: Vec<(String, f32)> = Resource::ALL
+                .iter()
+                .map(|r| (format!("{r:?}"), t.resource_color(*r).h * 360.0))
+                .chain([("sent".to_string(), sent.h * 360.0)])
+                .collect();
+            for (i, (a, x)) in hues.iter().enumerate() {
+                for (b, y) in &hues[i + 1..] {
+                    let gap = (x - y).abs().min(360.0 - (x - y).abs());
+                    assert!(gap >= 30.0, "{a} vs {b}");
+                }
+            }
+        }
     }
 
     #[test]

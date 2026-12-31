@@ -51,6 +51,9 @@ pub(crate) enum Field {
     TeamsInvite,
     /// The SSH host of a remote machine to add (Analytics, Machines).
     RemoteHost,
+    /// System page: search in the busiest apps, and in the listening ports.
+    AppSearch,
+    PortSearch,
 }
 
 pub(crate) struct Inputs {
@@ -67,6 +70,8 @@ pub(crate) struct Inputs {
     pub teams_endpoint: Entity<InputState>,
     pub teams_invite: Entity<InputState>,
     pub remote_host: Entity<InputState>,
+    pub app_search: Entity<InputState>,
+    pub port_search: Entity<InputState>,
 }
 
 impl Inputs {
@@ -85,6 +90,8 @@ impl Inputs {
             Field::TeamsEndpoint => &self.teams_endpoint,
             Field::TeamsInvite => &self.teams_invite,
             Field::RemoteHost => &self.remote_host,
+            Field::AppSearch => &self.app_search,
+            Field::PortSearch => &self.port_search,
         }
     }
 }
@@ -103,7 +110,9 @@ pub(crate) enum Limit {
 /// (or `demo-br`, bottom-right) shows a sticky success (with an action) + loading + error stack;
 /// `confirm-remove=<index>` opens the remove-account dialog of that account. `lang=fr|en` shows
 /// the window in that language, `page=<name>` opens that page (`onboarding` and `teams`
-/// included), `scroll=<px>` scrolls the page body down once laid out (nothing saved).
+/// included), `scroll=<px>` scrolls the page body down once laid out, `confirm-end=<text>`
+/// opens the System page's End dialog once, after the first sample, for the first app that can
+/// be ended whose folder hint or name contains `<text>` (it never confirms; nothing saved).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct DevUi {
     pub focus_plan: bool,
@@ -122,6 +131,8 @@ pub(crate) struct DevUi {
     pub page: Option<Page>,
     /// Scroll the page body down by this many px once, after the first layout.
     pub scroll: Option<f32>,
+    /// Open the End dialog once for the first endable app whose hint or name contains this.
+    pub confirm_end: Option<String>,
 }
 
 impl DevUi {
@@ -140,6 +151,7 @@ impl DevUi {
                 }
                 "toasts" if !value.is_empty() => dev.toasts = Some(value.to_string()),
                 "confirm-remove" => dev.confirm_remove = value.parse().ok(),
+                "confirm-end" if !value.is_empty() => dev.confirm_end = Some(value.to_string()),
                 "lang" => {
                     dev.lang = match value {
                         "fr" => Some(Lang::Fr),
@@ -154,6 +166,7 @@ impl DevUi {
                         "appearance" => Some(Page::Appearance),
                         "notifications" => Some(Page::Notifications),
                         "analytics" => Some(Page::Analytics),
+                        "system" => Some(Page::System),
                         "teams" => Some(Page::Teams),
                         "general" => Some(Page::General),
                         _ => None,
@@ -226,9 +239,9 @@ pub(crate) struct SettingsView {
     /// Remote machine id whose removal waits for confirmation (the same dialog).
     pub confirm_remove_machine: Option<String>,
     /// The dialog's buttons (Cancel has the focus when it opens).
-    confirm_cancel: FocusHandle,
+    pub(crate) confirm_cancel: FocusHandle,
     confirm_ok: FocusHandle,
-    root_focus: FocusHandle,
+    pub(crate) root_focus: FocusHandle,
     nav_focus: Vec<FocusHandle>,
     /// The sidebar's update button (a tab stop only while it is shown and clickable).
     update_focus: FocusHandle,
@@ -287,6 +300,11 @@ pub(crate) struct SettingsView {
     sidebar_anim: Option<(Instant, f32, f32)>,
     /// Outer sidebar width drawn this frame (0 without a sidebar).
     pub sidebar_w: f32,
+    /// System page: its state, and the sampling task (only while the page is shown).
+    pub system: crate::system::SystemState,
+    pub monitor_task: Option<Task<()>>,
+    /// The System page's batch of program icons being read (dropped with the page).
+    pub icon_task: Option<Task<()>>,
     subs: Vec<Subscription>,
 }
 
@@ -319,7 +337,7 @@ pub(crate) fn sidebar_progress(outer_w: f32) -> f32 {
 }
 
 /// Every fixed text field.
-const FIELDS: [Field; 13] = [
+const FIELDS: [Field; 15] = [
     Field::ChatId,
     Field::TelegramToken,
     Field::DiscordWebhook,
@@ -333,12 +351,15 @@ const FIELDS: [Field; 13] = [
     Field::TeamsEndpoint,
     Field::TeamsInvite,
     Field::RemoteHost,
+    Field::AppSearch,
+    Field::PortSearch,
 ];
 
 /// Sidebar pages, in order.
-pub(crate) const NAV: [Page; 6] = [
+pub(crate) const NAV: [Page; 7] = [
     Page::Accounts,
     Page::Analytics,
+    Page::System,
     Page::Teams,
     Page::Appearance,
     Page::Notifications,
@@ -360,6 +381,7 @@ pub(crate) fn page_title(page: Page) -> &'static str {
         Page::Appearance => "Appearance",
         Page::Notifications => "Notifications",
         Page::Analytics => "Analytics",
+        Page::System => "System",
         Page::Teams => "Teams",
         Page::General => "General",
     }
@@ -372,6 +394,7 @@ fn page_glyph(page: Page) -> &'static str {
         Page::Appearance => glyph::APPEARANCE,
         Page::Notifications => glyph::NOTIFICATIONS,
         Page::Analytics => glyph::ANALYTICS,
+        Page::System => glyph::SYSTEM,
         Page::Teams => glyph::TEAMS,
         Page::General | Page::Onboarding => glyph::GENERAL,
     }
@@ -486,6 +509,8 @@ impl SettingsView {
             // An invite link is a secret until used: masked like the token fields.
             teams_invite: secret(window, cx, t(lang, "Paste your invite link")),
             remote_host: text(window, cx, String::new(), "dev"),
+            app_search: text(window, cx, String::new(), t(lang, "Name or PID")),
+            port_search: text(window, cx, String::new(), t(lang, "Port, program or PID")),
         };
         let warn = cx.new(|_| {
             SliderState::new()
@@ -604,6 +629,9 @@ impl SettingsView {
             sidebar_was_collapsed: None,
             sidebar_anim: None,
             sidebar_w: 0.0,
+            system: Default::default(),
+            monitor_task: None,
+            icon_task: None,
             subs,
         }
     }
@@ -720,12 +748,19 @@ impl SettingsView {
         let page = crate::reachable_page(page, &self.edited.settings);
         if self.page != page {
             self.flush(cx);
+            if self.page == Page::System {
+                // Sampling stops and the end dialog closes with the page.
+                self.stop_monitor(window, cx);
+            }
             self.page = page;
             self.scroll = ScrollHandle::new();
             if page == Page::Appearance {
                 self.monitors = codenotch_ui_kit::window::monitors();
             }
             crate::remember_page(page, cx);
+            if page == Page::System {
+                self.start_monitor(window, cx);
+            }
             cx.notify();
         }
     }
@@ -914,7 +949,8 @@ impl SettingsView {
     pub fn cancel_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let account = self.confirm_remove.take().is_some();
         let machine = self.confirm_remove_machine.take().is_some();
-        if account || machine {
+        let end = self.system.confirm.take().is_some();
+        if account || machine || end {
             window.focus(&self.root_focus);
             cx.notify();
         }
@@ -946,6 +982,10 @@ impl SettingsView {
     /// Remove the account in the dialog, then offer an undo for 6 s. A custom endpoint's
     /// token is deleted only once the undo is no longer possible.
     pub fn confirm_remove_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(request) = self.system.confirm.take() {
+            self.confirm_end_now(request, window, cx);
+            return;
+        }
         if let Some(id) = self.confirm_remove_machine.take() {
             self.confirm_remove_machine_now(id, window, cx);
             return;
@@ -1005,13 +1045,18 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if (self.confirm_remove.is_none() && self.confirm_remove_machine.is_none())
+        if (self.confirm_remove.is_none()
+            && self.confirm_remove_machine.is_none()
+            && self.system.confirm.is_none())
             || event.keystroke.modifiers.modified()
         {
             return;
         }
         match event.keystroke.key.as_str() {
             "escape" => self.cancel_remove(window, cx),
+            // Ending a process: Enter presses the focused button (Cancel when it opens), never
+            // "End" by itself.
+            "enter" if self.system.confirm.is_some() => return,
             "enter" => self.confirm_remove_now(window, cx),
             _ => return,
         }
@@ -1023,8 +1068,16 @@ impl SettingsView {
     /// in a footer.
     fn render_remove_dialog(&self, t_: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lang = self.lang();
-        // (name, what the removal does, a further note).
-        let (name, body, extra) = if let Some(id) = self.confirm_remove_machine.as_deref() {
+        // Lines that say which program is ended (folder, PID): System page only.
+        let mut details: Vec<String> = Vec::new();
+        // (title, what the action does, a further note, the confirming button's label).
+        let (title, body, extra, ok_label) = if let Some(request) = &self.system.confirm {
+            // End a process (System page): the program, its folder when another program has
+            // the same name, and the exact count, all frozen on open.
+            let d = crate::system::end_dialog_text(lang, request);
+            details = d.details;
+            (d.title, d.body, Some(d.note), t(lang, "End").to_string())
+        } else if let Some(id) = self.confirm_remove_machine.as_deref() {
             let m = self
                 .edited
                 .settings
@@ -1042,7 +1095,12 @@ impl SettingsView {
                 "Sessions the machine has already deleted cannot be read again if you add it back.",
             )
             .to_string();
-            (name, body, Some(extra))
+            (
+                remove_title(lang, &name),
+                body,
+                Some(extra),
+                remove_label(lang),
+            )
         } else {
             let id = self.confirm_remove.clone()?;
             let account = self.edited.account(&id)?;
@@ -1055,7 +1113,7 @@ impl SettingsView {
             let extra = (!account.uses_custom_endpoint()).then(|| {
                 t(lang, "A detected account is not added back automatically: find it under Removed accounts to add it again.").to_string()
             });
-            (name, body, extra)
+            (remove_title(lang, &name), body, extra, remove_label(lang))
         };
         let backdrop = if t_.dark { 0.55 } else { 0.32 };
         let cancel = self.on_view(cx, |this, window, cx| this.cancel_remove(window, cx));
@@ -1071,11 +1129,7 @@ impl SettingsView {
                     .line_height(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t_.foreground)
-                    .child(crate::i18n::tf(
-                        lang,
-                        "Remove “{name}”?",
-                        &[("name", &name)],
-                    )),
+                    .child(title),
             )
             .child(
                 div()
@@ -1084,6 +1138,18 @@ impl SettingsView {
                     .text_color(t_.muted_foreground)
                     .child(body),
             );
+        for line in details {
+            // Shown in full: a long folder wraps, never truncated.
+            text = text.child(
+                div()
+                    .w_full()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(t_.foreground)
+                    .font(widgets::tabular(t_))
+                    .child(line),
+            );
+        }
         if let Some(extra) = extra {
             text = text.child(
                 div()
@@ -1127,7 +1193,7 @@ impl SettingsView {
                             .on_click(cancel),
                     )
                     .child(
-                        widgets::Btn::new("remove-ok", t(lang, "Remove").to_string(), *t_)
+                        widgets::Btn::new("remove-ok", ok_label, *t_)
                             .kind(widgets::BtnKind::DestructiveSolid)
                             .focus(self.confirm_ok.clone())
                             .on_click(confirm),
@@ -2336,23 +2402,55 @@ impl Render for SettingsView {
                 self.open_remove_confirm(id, window, cx);
             }
         }
+        // Dev capture: the End dialog of an app, once the first sample is in (never confirmed).
+        if self.page == Page::System && self.system.sample.is_some() {
+            if let Some(text) = self.dev.confirm_end.take() {
+                let key = self
+                    .system
+                    .groups
+                    .iter()
+                    .filter(|g| g.can_end)
+                    .find(|g| {
+                        g.name.contains(&text)
+                            || self
+                                .system
+                                .hints
+                                .get(&g.key)
+                                .is_some_and(|h| h.contains(&text))
+                    })
+                    .map(|g| g.key.clone());
+                let request = key.and_then(|k| self.system.end_group(&k));
+                self.open_end_confirm(request, window, cx);
+            }
+        }
         if self.component_dark != Some(theme.dark) {
             self.component_dark = Some(theme.dark);
             controls::apply_component_theme(&theme, Some(window), cx);
         }
         self.focused_input = self.find_focused_input(window, cx);
-        // Dev capture: scroll once the body has been laid out (it has a scroll range).
+        // Dev capture: scroll once the body has been laid out (it has a scroll range). The
+        // System page is short until its first sample: wait for it, then scroll on the frame
+        // after, once the page laid out with it.
         if let Some(y) = self.dev.scroll {
             let max = f32::from(self.scroll.max_offset().height);
-            if max > 0.0 {
+            let waiting = self.page == Page::System && self.system.sample.is_none();
+            if max > 0.0 && !waiting {
                 self.dev.scroll = None;
-                self.scroll.set_offset(gpui::point(px(0.), px(-y.min(max))));
+                cx.on_next_frame(window, move |this, _, cx| {
+                    let max = f32::from(this.scroll.max_offset().height);
+                    this.scroll.set_offset(gpui::point(px(0.), px(-y.min(max))));
+                    cx.notify();
+                });
             } else {
                 window.request_animation_frame();
             }
         }
         // Narrow flag and sidebar width first: the page layout depends on them.
         self.update_sidebar(window);
+        // The window opened directly on the System page: start sampling (`go` does it after).
+        if self.page == Page::System && self.monitor_task.is_none() {
+            self.start_monitor(window, cx);
+        }
         let snap = self.model.read(cx).snapshot.clone();
         let onboarding = self.page == Page::Onboarding;
         let (title, sub) = self.page_heading(&snap, window, lang);
@@ -2366,16 +2464,20 @@ impl Render for SettingsView {
         // statistics page 1000 px), centred, scrolling under the header strip. It holds the
         // root focus handle (see `drag_region`).
         let max_w = match self.page {
-            Page::Analytics => SETTINGS_STATS_MAX_W,
+            // The System page is as wide as Analytics (five cards in a row).
+            Page::Analytics | Page::System => SETTINGS_STATS_MAX_W,
             // The welcome steps: one narrow column, the heading included.
             Page::Onboarding => ONBOARDING_MAX_W,
             _ => SETTINGS_CONTENT_MAX_W,
         };
+        // A long page offers "Back to top" once scrolled down (one line per page: here).
+        let back_to_top = matches!(self.page, Page::System);
         let pane = div()
             .id("pane")
             .track_focus(&self.root_focus)
             .flex_1()
             .min_h(px(0.))
+            .relative()
             .flex()
             .flex_col()
             .child(
@@ -2387,7 +2489,11 @@ impl Render for SettingsView {
                     .track_scroll(&self.scroll)
                     .px(px(pad))
                     .pt(px(12.))
-                    .pb(px(48.))
+                    .pb(px(if back_to_top {
+                        widgets::BACK_TO_TOP_ROOM.max(48.)
+                    } else {
+                        48.
+                    }))
                     .child(
                         div()
                             .w_full()
@@ -2401,7 +2507,17 @@ impl Render for SettingsView {
                             })
                             .child(body),
                     ),
-            );
+            )
+            // Over the pane, in its right gutter; it does not scroll with the page. It
+            // reads the offset each frame (scrolling repaints the view), so it also follows a
+            // page change, which starts a new scroll handle at the top.
+            .when(back_to_top, |d| {
+                d.children(widgets::back_to_top(
+                    &theme,
+                    t(lang, "Back to top").to_string(),
+                    &self.scroll,
+                ))
+            });
         // The page: a flat tone meeting the sidebar at one edge, the header strip on top.
         let header = self.render_header_bar(&theme, lang, actions, maximized, window, cx);
         let page = div()
@@ -2437,6 +2553,16 @@ impl Render for SettingsView {
     }
 }
 
+/// Title of the remove dialog.
+fn remove_title(lang: Lang, name: &str) -> String {
+    crate::i18n::tf(lang, "Remove “{name}”?", &[("name", name)])
+}
+
+/// The remove dialog's confirming button.
+fn remove_label(lang: Lang) -> String {
+    t(lang, "Remove").to_string()
+}
+
 impl SettingsView {
     /// The page heading: a sentence built from the data on Accounts and Analytics, else the
     /// page's name.
@@ -2468,6 +2594,7 @@ mod tests {
             [
                 Page::Accounts,
                 Page::Analytics,
+                Page::System,
                 Page::Appearance,
                 Page::Notifications,
                 Page::General,
@@ -2515,14 +2642,21 @@ mod tests {
                 lang: None,
                 page: None,
                 scroll: None,
+                confirm_end: None,
             }
         );
+        assert_eq!(
+            DevUi::parse("confirm-end=0demo").confirm_end.as_deref(),
+            Some("0demo")
+        );
+        assert_eq!(DevUi::parse("confirm-end=").confirm_end, None);
         let d = DevUi::parse("lang=fr,page=onboarding,scroll=640");
         assert_eq!(
             (d.lang, d.page, d.scroll),
             (Some(Lang::Fr), Some(Page::Onboarding), Some(640.0))
         );
         assert_eq!(DevUi::parse("page=teams").page, Some(Page::Teams));
+        assert_eq!(DevUi::parse("page=system").page, Some(Page::System));
         assert_eq!(
             DevUi::parse("lang=de,page=nope,scroll=-3"),
             DevUi::default()

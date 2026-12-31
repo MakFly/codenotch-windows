@@ -22,7 +22,18 @@ windows-sys = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Security_Credentials",
     "Win32_System_Com",
+    # System monitor (`monitor` module)
+    "Wdk_System_SystemInformation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
 ] }
+# Packaged apps' logos (`monitor::store_logo`): the manifest's XML and the PNG. Exception granted:
+# the exact versions already in Cargo.lock (pulled by gpui), so no second copy is built; only the
+# PNG decoder of `image`.
+roxmltree = "=0.20.0"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 # Taskbar free-space measurement (`taskbar` module only) needs UI Automation, which windows-sys
 # does not project. Exception granted for this module: the exact `windows` version already in
@@ -34,3 +45,6 @@ windows = { version = "=0.61.3", default-features = false, features = [
     "Win32_System_Com",
     "Win32_UI_Accessibility",
 ] }
+
+[dev-dependencies]
+tempfile.workspace = true
