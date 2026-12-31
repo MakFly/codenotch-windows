@@ -18,6 +18,7 @@
 //! | [`logging`] | small rotating file logger in `<data dir>\logs\`, [`logging::redact`] |
 //! | [`pool`] | accounts reading the same usage pool (Grok Build seen from the CLI and the desktop app): shown once |
 //! | [`remote`] | remote machines (Analytics over SSH): per-machine status, test result, error messages |
+//! | [`monitor`] | system monitor: processes grouped by program, per-agent trees, [`monitor::MonitorSource`], demo source |
 //! | [`demo`] | [`Snapshot::demo`] with every state, [`Snapshot::demo_for`] the detected providers |
 //!
 //! Conventions (binding for every crate):
@@ -37,6 +38,7 @@ pub mod http;
 pub mod i18n;
 pub mod logging;
 pub mod model;
+pub mod monitor;
 pub mod paths;
 pub mod pool;
 pub mod provider;

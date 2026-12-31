@@ -1,7 +1,7 @@
 //! # codenotch-ui-settings
 //!
-//! Settings window (Accounts / Appearance / Notifications / Analytics / Teams / General), first-run
-//! onboarding and the analytics view. Config keys: `codenotch_core::config::Settings`.
+//! Settings window (Accounts / Analytics / System / Teams / Appearance / Notifications / General),
+//! first-run onboarding and the analytics view. Config keys: `codenotch_core::config::Settings`.
 //!
 //! Inputs: the [`UiModel`] entity. Outputs: `UiModel::send(Command)`. The window never mutates
 //! config directly: it keeps a local edited copy of the snapshot's `Config` and sends
@@ -14,8 +14,13 @@
 //! * `widgets` — Windows 11 (WinUI 3) toggle switch, combo box, buttons and settings cards
 //!   drawn with gpui primitives.
 //! * `view` — window state, editing model, chrome. `pages` — page bodies (`pages_stats`: the
-//!   statistics page body, over the pure `stats` model; `pages_teams`: the Teams page).
+//!   statistics page body, over the pure `stats` model; `pages_teams`: the Teams page;
+//!   `pages_system`: the System page and its sampling task, over the pure `system` state).
 //!   `i18n` — French.
+//!
+//! The System page samples the PC through the [`MonitorSource`] the app sets with
+//! [`set_monitor`] (the real one or the demo one); without it the page says "Not available".
+//! It samples only while it is shown, and nothing it reads is logged, saved or sent.
 //!
 //! The window is a normal, activating, taskbar-visible window with a custom-drawn 32 px title
 //! bar (drag region) whose minimise / maximise / close caption buttons are native hit-test
@@ -27,17 +32,21 @@ mod logic;
 mod pages;
 mod pages_remote;
 mod pages_stats;
+mod pages_system;
 mod pages_teams;
 mod stats;
+mod system;
 mod view;
 mod widgets;
 
+use codenotch_core::monitor::MonitorSource;
 use codenotch_ui_kit::controls::Root;
 use codenotch_ui_kit::{metrics, UiModel};
 use gpui::{
     px, size, App, AppContext, Bounds, Entity, Global, Pixels, TitlebarOptions, WeakEntity,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
+use std::sync::Arc;
 use view::SettingsView;
 
 /// The settings page's hotkey validator ("ctrl + alt + n" → "Ctrl+Alt+N"); exported so the app can
@@ -103,6 +112,18 @@ pub fn flush_pending(cx: &mut App) {
     }
 }
 
+/// Where the System page samples the PC: the real source in normal mode, the demo one under
+/// `--demo` (which can never end a real process). Call it once at start-up; the page shows
+/// "Not available" until it is set.
+pub fn set_monitor(source: Arc<dyn MonitorSource>, cx: &mut App) {
+    cx.set_global(Monitor(source));
+}
+
+/// The source set by [`set_monitor`].
+pub(crate) struct Monitor(pub Arc<dyn MonitorSource>);
+
+impl Global for Monitor {}
+
 /// Pages of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -112,6 +133,8 @@ pub enum Page {
     Notifications,
     General,
     Analytics,
+    /// What the PC is doing: load, AI agents, busiest apps, listening ports.
+    System,
     /// Opt-in sync with a CodeNotch Teams server.
     Teams,
 }

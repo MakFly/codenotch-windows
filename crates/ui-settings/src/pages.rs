@@ -99,6 +99,7 @@ impl SettingsView {
             Page::Appearance => self.page_appearance(snap, t_, lang, cx),
             Page::Notifications => self.page_notifications(snap, t_, lang, cx),
             Page::Analytics => self.page_analytics(snap, t_, lang, window, cx),
+            Page::System => self.page_system(t_, lang, window, cx),
             Page::Teams => self.page_teams(snap, t_, lang, window, cx),
             Page::General => self.page_general(snap, t_, lang, cx),
         }

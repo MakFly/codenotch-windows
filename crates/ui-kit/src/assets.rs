@@ -23,6 +23,12 @@ const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 /// Bundled icons, by file name: Lucide 1.43.0, except `grip-vertical` (Tabler Icons 3.64.0,
 /// outline, dots filled instead of stroked).
 const ICONS: &[(&str, &[u8])] = &[
+    ("activity", include_bytes!("../assets/icons/activity.svg")),
+    (
+        "app-window",
+        include_bytes!("../assets/icons/app-window.svg"),
+    ),
+    ("arrow-up", include_bytes!("../assets/icons/arrow-up.svg")),
     ("bell", include_bytes!("../assets/icons/bell.svg")),
     (
         "chart-column",

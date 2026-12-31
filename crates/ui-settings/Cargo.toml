@@ -19,3 +19,7 @@ log.workspace = true
 # Crate-local dependencies go below this line.
 serde_json.workspace = true
 chrono.workspace = true
+# Program icons (System page) become gpui `RenderImage`s, whose frames are `image` types. Exception
+# granted: the exact `image` version already in Cargo.lock (pulled by gpui), so no second copy is
+# built; no feature of its own.
+image = { version = "=0.25.10", default-features = false }

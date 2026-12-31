@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "codenotch-activity",
  "codenotch-core",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-activity"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-analytics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-teams-schema",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-activity",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-hook"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "codenotch-activity",
  "codenotch-core",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-notify"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1107,10 +1107,13 @@ dependencies = [
 
 [[package]]
 name = "codenotch-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "codenotch-core",
+ "image",
  "log",
+ "roxmltree",
+ "tempfile",
  "tray-icon",
  "windows 0.61.3",
  "windows-sys 0.61.2",
@@ -1118,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-providers"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1133,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-providers-extra"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1150,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-teams"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "codenotch-core",
  "codenotch-teams-schema",
@@ -1163,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-teams-schema"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1172,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-ui-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "codenotch-core",
  "futures",
@@ -1187,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "codenotch-ui-notch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
@@ -1200,12 +1203,13 @@ dependencies = [
 
 [[package]]
 name = "codenotch-ui-settings"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "codenotch-core",
  "codenotch-ui-kit",
  "gpui",
+ "image",
  "log",
  "serde_json",
 ]

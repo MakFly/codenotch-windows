@@ -170,6 +170,18 @@ pub fn toggle_maximize(window: &Window) {
     window.zoom_window();
 }
 
+/// The window is minimised (iconic). `false` when its HWND cannot be read.
+pub fn is_minimized(window: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(h) = hwnd(window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        // SAFETY: `h` is this window's live HWND; the call only reads its state.
+        return unsafe { IsIconic(h as windows_sys::Win32::Foundation::HWND) } != 0;
+    }
+    let _ = window;
+    false
+}
+
 /// [`bring_to_front`] for a gpui window.
 pub fn bring_window_to_front(window: &Window) -> bool {
     match hwnd(window) {

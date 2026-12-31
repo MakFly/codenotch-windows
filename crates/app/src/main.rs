@@ -7,8 +7,9 @@
 //! codenotch --demo         GUI on fake figures for the providers detected here, no engine, no network
 //! codenotch --demo --settings      the same, with the settings window open
 //! codenotch --settings-page=<page> open the settings on accounts | appearance | notifications |
-//!                                  analytics | teams | general (implies --settings; works with
-//!                                  --demo)
+//!                                  analytics | system | teams | general (implies --settings;
+//!                                  works with --demo, where the System page shows made-up
+//!                                  processes and cannot end a real one)
 //! codenotch --demo --theme=<mode>  demo with the theme setting forced to light | dark | system
 //! codenotch --demo --preview-reset  demo that shows the reset card at start (visual checks)
 //! codenotch --demo --preview-card   demo with the notch open on the first account's hover card
@@ -66,6 +67,7 @@ fn settings_page(args: &[String]) -> Option<Page> {
         "appearance" => Some(Page::Appearance),
         "notifications" => Some(Page::Notifications),
         "analytics" => Some(Page::Analytics),
+        "system" => Some(Page::System),
         "teams" => Some(Page::Teams),
         "general" => Some(Page::General),
         _ => None,
@@ -166,7 +168,7 @@ fn main() {
             "codenotch {}\n\n\
              Usage: codenotch [--demo [--theme=<mode>]] [--settings] [--settings-page=<page>]\n\
              \x20      codenotch --once | doctor | --version\n\n\
-             <page>: accounts | appearance | notifications | analytics | teams | general\n\
+             <page>: accounts | appearance | notifications | analytics | system | teams | general\n\
              <mode>: light | dark | system (demo only)",
             codenotch_core::VERSION
         ),
@@ -296,6 +298,10 @@ mod tests {
             parse_args(&args(&["--settings-page=analytics"])),
             gui(true, Some(Page::Analytics))
         );
+        assert_eq!(
+            parse_args(&args(&["--settings-page=System"])),
+            gui(true, Some(Page::System))
+        );
         assert_eq!(parse_args(&args(&["--demo"])), demo(false, None));
         assert_eq!(
             parse_args(&args(&["--demo", "--settings"])),
@@ -313,6 +319,7 @@ mod tests {
             ("appearance", Page::Appearance),
             ("notifications", Page::Notifications),
             ("analytics", Page::Analytics),
+            ("system", Page::System),
             ("teams", Page::Teams),
             ("general", Page::General),
         ] {
