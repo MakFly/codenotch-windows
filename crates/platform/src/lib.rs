@@ -11,6 +11,7 @@
 //! | [`backdrop::luminance`] | UI timer, 500 ms while folded | small GDI capture |
 //! | [`taskbar::probe`] | UI timer, 250 ms in taskbar mode | cache read; measuring runs on its own thread |
 //! | [`hotkey::register`] | any (UI) | runs its own message-loop thread; callback on that thread |
+//! | [`monitor::WinMonitor`] | System page task, background thread | `sample` ~1/s while the page is visible; PDH opens on a helper thread |
 //! | [`WinSystem`], [`secrets::CredentialStore`] | engine thread / any | thread-safe, stateless |
 //!
 //! Note: monitor enumeration and window placement helpers live in `codenotch-ui-kit::window`
@@ -27,6 +28,7 @@ pub mod autostart;
 pub mod backdrop;
 pub mod desktop;
 pub mod hotkey;
+pub mod monitor;
 pub mod process;
 pub mod secrets;
 pub mod single_instance;

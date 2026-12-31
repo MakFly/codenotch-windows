@@ -48,6 +48,13 @@ shader. The rest is written for this copy.
    `wght` axis value DirectWrite picks from an in-memory font, as `add_fonts` builds it.
 5. **Toolchain warning** (`taffy.rs`): explicit `f32` literals where the pinned compiler warns
    about the `f64` fallback.
+6. **Truncated text measured again** (`elements/text.rs`, `TextLayout::layout`): a text that
+   does not wrap (`whitespace_nowrap`, `truncate()`) has no wrap width, so upstream kept its
+   first measurement for the whole layout; when that first pass offered about 0 px, the text
+   stayed truncated to "…" whatever width it got in the end. `TextLayoutInner` now remembers
+   the width it truncated to (`truncate_width`) and measures again when the width differs, each
+   time from the original text and a fresh copy of the runs (`truncate_line` rewrites them).
+   Text without `text_overflow` measures as before.
 
 ## Updating
 

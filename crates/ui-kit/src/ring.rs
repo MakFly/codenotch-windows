@@ -16,8 +16,8 @@
 use crate::metrics::{ring_units as u, RING_BOX, RING_K};
 use codenotch_core::config::WeeklyRing;
 use gpui::{
-    canvas, fill, point, px, size, transparent_black, Bounds, Canvas, FillOptions, Hsla,
-    PathBuilder, PathStyle, Pixels, Point, Styled, Window,
+    canvas, fill, point, px, size, Bounds, Canvas, FillOptions, Hsla, PathBuilder, PathStyle,
+    Pixels, Point, Styled, Window,
 };
 use std::f32::consts::PI;
 
@@ -280,12 +280,14 @@ pub fn paint_arc(
     if sweep_deg >= 359.999 {
         let outer = radius + width / 2.0;
         // The rounded quad shader antialiases both circular edges continuously, even when
-        // the track is only a few device pixels wide.
+        // the track is only a few device pixels wide. The hole is the track's colour at zero
+        // opacity, not transparent black: the shader blends the background into the inner
+        // edge's antialiasing, and black left a grey fringe there on light surfaces.
         if width >= outer {
             paint_disc(window, center, outer, color);
         } else {
             window.paint_quad(
-                fill(circle_bounds(center, outer), transparent_black())
+                fill(circle_bounds(center, outer), color.opacity(0.0))
                     .corner_radii(px(outer))
                     .border_widths(px(width))
                     .border_color(color),

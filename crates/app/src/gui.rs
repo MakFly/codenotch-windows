@@ -9,6 +9,7 @@
 use crate::i18n::tf;
 use codenotch_core::config::ThemeMode;
 use codenotch_core::model::{Command, Event, EventSink, ProviderKind, Snapshot};
+use codenotch_core::monitor::{DemoMonitor, MonitorSource};
 use codenotch_core::{Config, Paths};
 use codenotch_engine::{EngineHandle, EngineOptions};
 use codenotch_platform::hotkey::{self, HotkeyHandle};
@@ -203,6 +204,16 @@ pub enum Run {
         preview_reset: bool,
         preview_card: bool,
     },
+}
+
+/// Where the System page samples the PC: this PC in normal mode; made-up processes under
+/// `--demo`, whose "End" only removes demo rows and can never end a real process.
+fn monitor_source(demo: bool) -> Arc<dyn MonitorSource> {
+    if demo {
+        Arc::new(DemoMonitor::new())
+    } else {
+        Arc::new(codenotch_platform::monitor::WinMonitor)
+    }
 }
 
 /// The demo snapshot with the `--theme` override applied to its config.
@@ -451,6 +462,7 @@ pub fn run(
         .run(move |cx: &mut App| {
             codenotch_ui_kit::init(cx);
             codenotch_ui_notch::set_backdrop_sampler(codenotch_platform::backdrop::luminance);
+            codenotch_ui_settings::set_monitor(monitor_source(demo), cx);
             wire_taskbar();
 
             let (tx, rx) = std::sync::mpsc::channel::<Command>();
@@ -746,5 +758,26 @@ impl codenotch_core::SystemActions for DevSystem {
     }
     fn launch_at_startup(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codenotch_core::monitor::{EndOutcome, ProcessKey};
+
+    /// `--demo` can never end a real process: asked to end this test process (by its real PID,
+    /// with any start time), the demo source leaves it alone.
+    #[test]
+    fn demo_monitor_never_ends_a_real_process() {
+        let me = ProcessKey {
+            pid: std::process::id(),
+            started: 0,
+        };
+        let out = monitor_source(true).end(&[me]);
+        assert_eq!(out, vec![(me, EndOutcome::AlreadyGone)]);
+        // Its processes are made up: this one is not among them.
+        let sample = monitor_source(true).open().sample().unwrap();
+        assert!(sample.process_by_pid(std::process::id()).is_none());
     }
 }

@@ -76,6 +76,12 @@ pub mod glyph {
     pub const APPEARANCE: &str = "palette";
     pub const NOTIFICATIONS: &str = "bell";
     pub const ANALYTICS: &str = "chart-column";
+    pub const SYSTEM: &str = "activity";
+    pub const CHEVRON_UP: &str = "chevron-up";
+    /// "Back to top" on a long page.
+    pub const BACK_TO_TOP: &str = "arrow-up";
+    /// A program without an icon of its own (System page).
+    pub const APP: &str = "app-window";
     pub const TEAMS: &str = "users";
     pub const GENERAL: &str = "settings-2";
     pub const QUIT: &str = "power";
@@ -1318,6 +1324,59 @@ pub fn item_disabled(
     item(t, label, desc, control).when(disabled, |d| d.opacity(0.5))
 }
 
+/// Distance scrolled down (px) from which a long page offers "Back to top".
+pub const BACK_TO_TOP_AFTER: f32 = 300.0;
+/// "Back to top" sits this far above the bottom of the scrolling pane, and its right edge
+/// this far from the pane's right edge: in the side gutter (4 px clear of the content in the
+/// 40 px gutter; in the narrow 24 px one it reaches only the tables' own 16 px right padding,
+/// never an End button). The pane draws no scrollbar there.
+pub const BACK_TO_TOP_BOTTOM: f32 = 16.0;
+pub const BACK_TO_TOP_RIGHT: f32 = 4.0;
+/// Room a page with "Back to top" keeps under its last row (the button, and as much again
+/// around it), so the last row can always be scrolled clear of it.
+pub const BACK_TO_TOP_ROOM: f32 = BACK_TO_TOP_BOTTOM + CONTROL_H + 16.0;
+
+/// Whether "Back to top" shows for the pane's scroll offset (gpui's: 0 at the top, negative
+/// once scrolled down): from [`BACK_TO_TOP_AFTER`] px down.
+pub fn shows_back_to_top(offset_y: f32) -> bool {
+    offset_y.is_finite() && -offset_y >= BACK_TO_TOP_AFTER
+}
+
+/// "Back to top": a square outline icon button (arrow up, `label` as its tooltip, Tab /
+/// Enter / Space like every button) on an opaque card with a soft shadow, [`BACK_TO_TOP_RIGHT`]
+/// px from the right edge and [`BACK_TO_TOP_BOTTOM`] from the bottom of a `relative` parent
+/// laid over the pane `scroll` tracks. `None` near the top (see [`shows_back_to_top`]): it follows the pane's
+/// actual offset, read each frame. A click jumps to the top (the app has no smooth-scroll
+/// pattern). The page under it keeps [`BACK_TO_TOP_ROOM`] below its last row.
+pub fn back_to_top(
+    t: &Theme,
+    label: impl Into<SharedString>,
+    scroll: &gpui::ScrollHandle,
+) -> Option<Div> {
+    if !shows_back_to_top(f32::from(scroll.offset().y)) {
+        return None;
+    }
+    let scroll = scroll.clone();
+    Some(
+        div()
+            .absolute()
+            .right(px(BACK_TO_TOP_RIGHT))
+            .bottom(px(BACK_TO_TOP_BOTTOM))
+            .rounded(px(RADIUS))
+            .bg(t.card)
+            .shadow_md()
+            .child(
+                Btn::new("back-to-top", label, *t)
+                    .icon(glyph::BACK_TO_TOP)
+                    .on_click(move |window, _| {
+                        scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        // Hide the button and show the top now, not at the next repaint.
+                        window.refresh();
+                    }),
+            ),
+    )
+}
+
 /// Caption under a surface (12 px, muted).
 pub fn caption(t: &Theme, text: impl Into<SharedString>) -> Div {
     div()
@@ -1359,6 +1418,22 @@ pub fn error_strip(t: &Theme, text: impl Into<SharedString>) -> Div {
 #[cfg(test)]
 mod style_tests {
     use super::*;
+
+    #[test]
+    fn back_to_top_shows_from_300_px_down() {
+        assert!(!shows_back_to_top(0.0), "at the top");
+        assert!(!shows_back_to_top(-299.0));
+        assert!(shows_back_to_top(-300.0));
+        assert!(shows_back_to_top(-2400.0));
+        assert!(!shows_back_to_top(f32::NAN));
+        // The page keeps room under its last row: the 32 px button, 16 px under and over it.
+        assert_eq!(BACK_TO_TOP_ROOM, 64.0);
+        // In the gutter: 4 px clear of the content in the 40 px one; in the 24 px one it
+        // overlaps only the tables' 16 px right padding.
+        assert_eq!(40.0 - BACK_TO_TOP_RIGHT - CONTROL_H, 4.0);
+        assert_eq!(BACK_TO_TOP_RIGHT + CONTROL_H - 24.0, 12.0);
+        assert_eq!(ROW_PAD_X, 16.0);
+    }
 
     #[test]
     fn switch_is_blue_when_on() {
